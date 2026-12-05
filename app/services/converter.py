@@ -4,6 +4,7 @@ import asyncio
 import glob
 import json
 import logging
+import math
 import os
 import struct
 import time
@@ -13,6 +14,7 @@ from app.core import state
 from app.core.asyncio_utils import await_owned
 from app.core.config import TEMP_DIR
 from app.core.metrics import metrics
+from app.core.policy import MAX_NATIVE_GIF_BYTES
 from app.core.process import ProcessResult, process_supervisor
 from app.core.utils import safe_remove
 
@@ -24,6 +26,13 @@ _MP4_SAFE_CODECS = frozenset({"h264", "hevc", "h265", "mpeg4", "avc"})
 
 _FFPROBE_TIMEOUT = 10.0
 _FFMPEG_TIMEOUT = 300.0
+
+_NATIVE_GIF_PROFILES = (
+    (480, 15.0, 256),
+    (320, 12.0, 128),
+    (256, 10.0, 96),
+    (192, 8.0, 64),
+)
 
 _TG_MAX_BYTES = int(48.5 * 1024 * 1024)
 
@@ -61,6 +70,75 @@ async def _run_transform_process(
             max(0.0, time.monotonic() - started),
             operation=operation,
         )
+
+
+async def _render_native_gif(
+    source: str,
+    palette: str,
+    output: str,
+    profile: tuple[int, float, int],
+) -> int:
+    edge, rate, colors = profile
+    scale = (
+        f"fps={rate:.9f}:round=up:eof_action=pass,"
+        f"scale=w='min({edge},iw)':h='min({edge},ih)':"
+        "force_original_aspect_ratio=decrease:flags=lanczos"
+    )
+    common = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-threads",
+        str(_FFMPEG_THREADS),
+        "-i",
+        source,
+    ]
+    generate_palette = [
+        *common,
+        "-filter_threads",
+        str(_FFMPEG_THREADS),
+        "-vf",
+        f"{scale},palettegen=max_colors={colors}:stats_mode=diff",
+        "-frames:v",
+        "1",
+        palette,
+    ]
+    render = [
+        *common,
+        "-i",
+        palette,
+        "-filter_complex_threads",
+        str(_FFMPEG_THREADS),
+        "-filter_complex",
+        f"[0:v]{scale}[scaled];[scaled][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+        "-loop",
+        "0",
+        "-an",
+        "-fs",
+        str(MAX_NATIVE_GIF_BYTES + 64 * 1024),
+        output,
+    ]
+    for command, operation in (
+        (generate_palette, "native_gif_palette"),
+        (render, "native_gif_render"),
+    ):
+        result = await _run_transform_process(
+            command,
+            operation=operation,
+            stdout_pipe=False,
+            timeout=_FFMPEG_TIMEOUT,
+            cleanup_paths=(command[-1],),
+        )
+        if result.returncode != 0:
+            logger.warning(
+                "Native GIF transform failed (%s, %d): %s",
+                operation,
+                result.returncode,
+                result.stderr.decode("utf-8", errors="replace")[-400:],
+            )
+            return 0
+    return os.path.getsize(output) if os.path.exists(output) else 0
 
 
 def find_thumbnail(video_path: str) -> str | None:
@@ -681,110 +759,38 @@ class MediaConverter:
 
     @staticmethod
     async def convert_to_native_gif(video_path: str) -> str | None:
-        """Convert a video file to a native .gif with high-quality palette generation.
-
-        Uses FFmpeg's two-pass palettegen→paletteuse pipeline for optimal color
-        quantization (256 colors), capped at 480px width and 15fps for a good
-        balance of visual quality and file size.
-
-        This is an on-demand operation — only called when the user explicitly
-        requests the native file format. Uses gif_file_sem for bounded concurrency.
-
-        Returns:
-            Path to the output .gif file, or None on failure.
-        """
         if not video_path or not os.path.exists(video_path):
-            logger.warning("convert_to_native_gif: source not found: %s", video_path)
             return None
 
-        base = video_path.rsplit(".", 1)[0]
-        palette_path = os.path.join(TEMP_DIR, f"palette_{uuid.uuid4().hex}.png")
-        gif_path = f"{base}_{uuid.uuid4().hex}_native.gif"
+        palette_path = os.path.join(TEMP_DIR, f"media_{uuid.uuid4().hex}_palette.png")
+        gif_path = os.path.join(TEMP_DIR, f"media_{uuid.uuid4().hex}_native.gif")
         succeeded = False
-
-        scale_filter = (
-            "fps=15,scale=w='min(480,iw)':h=-2:force_divisible_by=2:flags=lanczos"
-        )
-
-        pass1_cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            video_path,
-            "-vf",
-            f"{scale_filter},palettegen=max_colors=256:stats_mode=diff",
-            "-frames:v",
-            "1",
-            palette_path,
-        ]
-
-        pass2_cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            video_path,
-            "-i",
-            palette_path,
-            "-filter_complex",
-            f"[0:v]{scale_filter}[scaled];[scaled][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
-            "-loop",
-            "0",
-            "-an",
-            gif_path,
-        ]
-
-        async def _run(cmd: list[str]) -> tuple[int, str]:
-            try:
-                process_result = await _run_transform_process(
-                    cmd,
-                    operation=(
-                        "native_gif_palette"
-                        if cmd is pass1_cmd
-                        else "native_gif_render"
-                    ),
-                    stdout_pipe=False,
-                    timeout=_FFMPEG_TIMEOUT,
-                    cleanup_paths=(cmd[-1],),
-                )
-            except TimeoutError:
-                return -1, "timeout"
-            return process_result.returncode, process_result.stderr.decode(
-                "utf-8", errors="ignore"
-            )
-
         try:
-            from app.core import state as _state
-
-            async with _state.gif_file_sem:
-                rc1, err1 = await _run(pass1_cmd)
-                if rc1 != 0:
-                    logger.error(
-                        "convert_to_native_gif: palettegen failed (rc=%d): %s",
-                        rc1,
-                        err1[-400:],
+            async with state.gif_file_sem, asyncio.timeout(_FFMPEG_TIMEOUT):
+                for profile in _NATIVE_GIF_PROFILES:
+                    size = await _render_native_gif(
+                        video_path, palette_path, gif_path, profile
                     )
-                    return None
+                    if size <= MAX_NATIVE_GIF_BYTES:
+                        succeeded = size > 0
+                        return gif_path if succeeded else None
 
-                rc2, err2 = await _run(pass2_cmd)
-                if rc2 != 0:
-                    logger.error(
-                        "convert_to_native_gif: paletteuse failed (rc=%d): %s",
-                        rc2,
-                        err2[-400:],
-                    )
-                    return None
-
-            if not os.path.exists(gif_path) or os.path.getsize(gif_path) == 0:
-                logger.error("convert_to_native_gif: output empty or missing")
-                return None
-
-            size_mb = os.path.getsize(gif_path) / (1024 * 1024)
-            logger.info("convert_to_native_gif: OK → %s (%.1f MB)", gif_path, size_mb)
-            succeeded = True
-            return gif_path
-
+                duration = (await _probe_full_meta(video_path)).get("duration_s")
+                if (
+                    isinstance(duration, int | float)
+                    and math.isfinite(duration)
+                    and duration > 0
+                ):
+                    rate = max(1 / 600, min(4.0, 1000 / duration))
+                else:
+                    rate = 2.0
+                size = await _render_native_gif(
+                    video_path, palette_path, gif_path, (48, rate, 32)
+                )
+                succeeded = 0 < size <= MAX_NATIVE_GIF_BYTES
+                return gif_path if succeeded else None
         except Exception:
-            logger.exception("convert_to_native_gif failed")
+            logger.exception("Native GIF conversion failed")
             return None
         finally:
             safe_remove(palette_path)

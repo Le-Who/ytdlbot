@@ -81,7 +81,9 @@ cookies, a proxy, payment, or manual CAPTCHA. See
 - Video, audio, photo, animation, document, mixed album, MP3, MP4, and explicit
   slideshow delivery paths. To save a standalone Telegram animation or video
   as a GIF, tap **Файлом (.gif)** below it. The bot replies with a `.gif`
-  document you can download. GIF export accepts source files up to 50 MiB.
+  document capped at 8 MiB. The bot preserves smaller original GIF files byte
+  for byte and lowers resolution or frame rate to fit the complete animation.
+  GIF export accepts source files up to 50 MiB.
   The bot temporarily keeps eligible uploads for export. If that copy expires
   and Telegram cannot supply the source, a previously generated GIF can still
   be reused while its Telegram file ID remains cached. The cloud Bot API can

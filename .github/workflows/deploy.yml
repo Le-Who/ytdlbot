@@ -4,6 +4,17 @@ on:
   push:
     branches:
       - vps
+  workflow_dispatch:
+    inputs:
+      telegram_media_mode:
+        description: Telegram downloaded-media mount operation
+        required: true
+        type: choice
+        options: [verify, enable, disable]
+      release_sha:
+        description: Exact active production release SHA
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,6 +25,7 @@ env:
 jobs:
   verify:
     name: Verify exact release SHA
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     services:
@@ -70,6 +82,7 @@ jobs:
             tests/test_compose_contract.py \
             tests/acceptance/test_media_release.py \
             tests/deploy/test_proxy_configuration.py \
+            tests/deploy/test_telegram_media_mounts.py \
             tests/deploy/test_release_scripts.py::test_routine_deploy_only_replaces_bot_and_preserves_host_state \
             tests/deploy/test_release_scripts.py::test_concurrent_deploy_is_rejected_by_project_lock \
             tests/deploy/test_release_scripts.py::test_project_root_must_match_existing_compose_identity \
@@ -217,6 +230,7 @@ jobs:
           install -m 0755 scripts/deploy-release.sh release-payload/scripts/deploy-release.sh
           install -m 0755 scripts/preflight-production.sh release-payload/scripts/preflight-production.sh
           install -m 0755 scripts/rollback-release.sh release-payload/scripts/rollback-release.sh
+          install -m 0755 scripts/telegram-media-mounts.py release-payload/scripts/telegram-media-mounts.py
           compose_sha="$(sha256sum release-payload/docker-compose.yml | awk '{print $1}')"
           {
             printf 'RELEASE_SHA=%s\n' "$GITHUB_SHA"
@@ -266,7 +280,7 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT || '22' }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
-          source: "release-payload/docker-compose.yml,release-payload/release.manifest,release-payload/scripts/bootstrap-migrate-production.sh,release-payload/scripts/bootstrap-production.sh,release-payload/scripts/deploy-release.sh,release-payload/scripts/preflight-production.sh,release-payload/scripts/rollback-release.sh"
+          source: "release-payload/docker-compose.yml,release-payload/release.manifest,release-payload/scripts/bootstrap-migrate-production.sh,release-payload/scripts/bootstrap-production.sh,release-payload/scripts/deploy-release.sh,release-payload/scripts/preflight-production.sh,release-payload/scripts/rollback-release.sh,release-payload/scripts/telegram-media-mounts.py"
           target: "${{ vars.VPS_PROJECT_PATH || '/opt/ytdlbot' }}/.incoming/${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
           strip_components: 1
           rm: false
@@ -345,9 +359,10 @@ jobs:
             scripts/bootstrap-production.sh
             scripts/deploy-release.sh
             scripts/preflight-production.sh
-            scripts/rollback-release.sh'
-            expected_files="$(printf '%s\n' ./docker-compose.yml ./release.manifest ./scripts/bootstrap-migrate-production.sh ./scripts/bootstrap-production.sh ./scripts/deploy-release.sh ./scripts/preflight-production.sh ./scripts/rollback-release.sh | LC_ALL=C sort)"
-            expected_entries="$(printf '%s\n' ./docker-compose.yml ./release.manifest ./scripts ./scripts/bootstrap-migrate-production.sh ./scripts/bootstrap-production.sh ./scripts/deploy-release.sh ./scripts/preflight-production.sh ./scripts/rollback-release.sh | LC_ALL=C sort)"
+            scripts/rollback-release.sh
+            scripts/telegram-media-mounts.py'
+            expected_files="$(printf '%s\n' ./docker-compose.yml ./release.manifest ./scripts/bootstrap-migrate-production.sh ./scripts/bootstrap-production.sh ./scripts/deploy-release.sh ./scripts/preflight-production.sh ./scripts/rollback-release.sh ./scripts/telegram-media-mounts.py | LC_ALL=C sort)"
+            expected_entries="$(printf '%s\n' ./docker-compose.yml ./release.manifest ./scripts ./scripts/bootstrap-migrate-production.sh ./scripts/bootstrap-production.sh ./scripts/deploy-release.sh ./scripts/preflight-production.sh ./scripts/rollback-release.sh ./scripts/telegram-media-mounts.py | LC_ALL=C sort)"
             verify_release_payload() {
               payload_root=$1
               test -d "$payload_root"
@@ -408,3 +423,71 @@ jobs:
               mv "$staging_dir" "$release_dir"
             fi
             sh "$release_dir/scripts/deploy-release.sh"
+
+  telegram-media-maintenance:
+    name: Maintain read-only Telegram downloaded media
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/vps'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 15
+    concurrency:
+      group: ytdlbot-production
+      cancel-in-progress: false
+    env:
+      PROJECT_ROOT: ${{ vars.VPS_PROJECT_PATH || '/opt/ytdlbot' }}
+      COMPOSE_PROJECT: ${{ vars.COMPOSE_PROJECT || 'ytdlbot' }}
+      RELEASE_SHA: ${{ inputs.release_sha }}
+      MEDIA_MODE: ${{ inputs.telegram_media_mode }}
+    steps:
+      - name: Validate the explicit maintenance request
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$COMPOSE_PROJECT" =~ ^[A-Za-z0-9_.-]+$ ]]
+          case "$MEDIA_MODE" in enable|disable|verify) ;; *) exit 2 ;; esac
+          case "$PROJECT_ROOT" in /*) ;; *) exit 2 ;; esac
+          case "$PROJECT_ROOT" in
+            /|//*|*/|*//*|*/./*|*/.|*/../*|*/..|*[!A-Za-z0-9._/-]*) exit 2 ;;
+          esac
+
+      - name: Checkout the active release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.release_sha }}
+          persist-credentials: false
+
+      - name: Fingerprint the version-bound maintenance driver
+        id: driver
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          sha256sum scripts/telegram-media-mounts.py | awk '{print "sha256=" $1}' >> "$GITHUB_OUTPUT"
+
+      - name: Apply or verify the media mounts over verified SSH
+        uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17
+        env:
+          DRIVER_SHA: ${{ steps.driver.outputs.sha256 }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || '22' }}
+          fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
+          command_timeout: 10m
+          envs: PROJECT_ROOT,COMPOSE_PROJECT,RELEASE_SHA,MEDIA_MODE,DRIVER_SHA
+          script: |
+            set -eu
+            release_dir="$PROJECT_ROOT/releases/$RELEASE_SHA"
+            driver="$release_dir/scripts/telegram-media-mounts.py"
+            current="$PROJECT_ROOT/.deploy/current.manifest"
+            test -f "$current" && test ! -L "$current"
+            test "$(grep -Fxc "RELEASE_SHA=$RELEASE_SHA" "$current")" = 1
+            test "$(grep -Fxc "COMPOSE_PROJECT=$COMPOSE_PROJECT" "$current")" = 1
+            test -d "$release_dir"
+            test "$(readlink -f "$release_dir")" = "$release_dir"
+            test -f "$driver" && test ! -L "$driver"
+            test "$(readlink -f "$driver")" = "$driver"
+            test "$(sha256sum "$driver" | awk '{print $1}')" = "$DRIVER_SHA"
+            python3 "$driver" "$MEDIA_MODE" "$PROJECT_ROOT" "$COMPOSE_PROJECT" "$RELEASE_SHA"

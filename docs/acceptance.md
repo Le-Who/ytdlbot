@@ -109,6 +109,11 @@ The legacy-cleanup regressions in `tests/test_callback_resource_regressions.py`,
   single-media callback job still prevent replay after link-cache expiry.
   Owned downloads and generated files are cleaned on early return, failure, and
   cancellation; unrelated cached sources remain available.
+- Native GIF documents are capped at 8 MiB. Small original GIFs retain their
+  exact bytes. Oversize renders are removed and retried at lower dimensions,
+  frame rate, or palette size, using the complete source. Uncapped cached
+  document IDs are bypassed without changing durable delivery keys or legacy
+  callback formats.
 - Confirmed local video/animation uploads bind their exact Telegram identity to
   the unchanged local source. GIF callbacks can reuse that source when cloud
   `getFile` rejects a file over 20 MB or Local Bot API recovery is unavailable.

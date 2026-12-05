@@ -47,7 +47,7 @@ from app.core.job_store import (
 )
 from app.core.logging import set_correlation_id
 from app.core.models import DownloadContext
-from app.core.policy import MAX_GIF_SOURCE_BYTES
+from app.core.policy import MAX_GIF_SOURCE_BYTES, MAX_NATIVE_GIF_BYTES
 from app.core.process import process_owner_scope, process_supervisor
 from app.core.texts import Texts
 from app.core.utils import (
@@ -82,6 +82,10 @@ def _gif_document_delivery_key(chat_id: int, cache_key: str) -> str:
     return f"gif-document:{chat_id}:{cache_key}"
 
 
+def _gif_document_cache_key(source_key: str) -> str:
+    return f"{source_key}:cap:{MAX_NATIVE_GIF_BYTES}"
+
+
 def _gif_source_cache_key(message: Message, token: str) -> tuple[str, Any | None]:
     """Scope exports to their exact sent source and original request token."""
     source = message.animation or message.video
@@ -98,6 +102,9 @@ async def _recover_telegram_gif_source(
     bot: Any, telegram_source: Any, owned_paths: list[str]
 ) -> str | None:
     """Track a unique source before its download can fail or be cancelled."""
+    from app.bot.telegram_gif_source import copy_mounted_gif_source
+    from app.core.asyncio_utils import await_owned
+
     local_source = state.local_sent_media_source(telegram_source)
     if local_source is not None:
         if not Path(local_source).name.startswith(state.RETAINED_GIF_SOURCE_PREFIX):
@@ -113,6 +120,14 @@ async def _recover_telegram_gif_source(
     descriptor, path = tempfile.mkstemp(prefix="gif_src_", suffix=".mp4", dir=TEMP_DIR)
     os.close(descriptor)
     owned_paths.append(path)
+    if TELEGRAM_LOCAL_ENDPOINT:
+        copied = await await_owned(
+            asyncio.to_thread(
+                copy_mounted_gif_source, bot, getattr(tg_file, "file_path", None), path
+            )
+        )
+        if copied is not None:
+            return path if copied else None
     await tg_file.download_to_drive(path)
     return path if os.path.getsize(path) > 0 else None
 
@@ -965,7 +980,8 @@ async def _export_native_gif(
     except Exception:  # noqa: BLE001, S110
         pass
 
-    cached_doc_id = await state.gifdoc_cache.get(cache_key)
+    document_cache_key = _gif_document_cache_key(cache_key)
+    cached_doc_id = await state.gifdoc_cache.get(document_cache_key)
     has_cached_doc = isinstance(cached_doc_id, str) and bool(cached_doc_id)
     if has_cached_doc:
         await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_WAIT)
@@ -1018,8 +1034,11 @@ async def _export_native_gif(
                 video_path = await _recover_telegram_gif_source(
                     context.bot, telegram_source, owned_paths
                 )
-        except Exception as e:  # noqa: BLE001
-            logger.warning("on_save_as_gif_file: TG re-download failed: %s", e)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(
+                "GIF export source recovery failed",
+                extra={"error_type": type(error).__name__},
+            )
 
     if not video_path:
         try:
@@ -1030,13 +1049,13 @@ async def _export_native_gif(
         return
 
     try:
-        val_size = os.path.getsize(video_path)
-        if val_size > MAX_GIF_SOURCE_BYTES:
-            await q.message.reply_text(Texts.GIF_FILE_TOO_LARGE, do_quote=True)
-            await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
-            return
+        source_size = os.path.getsize(video_path)
     except OSError:
-        pass
+        source_size = 0
+    if source_size > MAX_GIF_SOURCE_BYTES:
+        await q.message.reply_text(Texts.GIF_FILE_TOO_LARGE, do_quote=True)
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
+        return
 
     if state.gif_file_sem.locked():
         try:
@@ -1045,7 +1064,7 @@ async def _export_native_gif(
             pass
 
     gif_path: str | None
-    if _is_native_gif(video_path):
+    if 0 < source_size <= MAX_NATIVE_GIF_BYTES and _is_native_gif(video_path):
         gif_path = video_path
     else:
         with process_owner_scope(token):
@@ -1064,6 +1083,8 @@ async def _export_native_gif(
     durable_send_active = False
     try:
         with open(gif_path, "rb") as source:  # noqa: ASYNC230
+            if not 0 < os.fstat(source.fileno()).st_size <= MAX_NATIVE_GIF_BYTES:
+                raise ValueError("GIF output exceeds export size bounds")
             doc_input = InputFile(source, filename=f"animation_{token[:8]}.gif")
             durable_send_active = True
             outcome, sent = await _send_gif_document_durable(
@@ -1089,7 +1110,7 @@ async def _export_native_gif(
             return
 
         if sent is not None and sent.document:
-            await state.gifdoc_cache.set(cache_key, sent.document.file_id)
+            await state.gifdoc_cache.set(document_cache_key, sent.document.file_id)
             logger.info(
                 "on_save_as_gif_file: cached gif doc_file_id globally (%s)",
                 cache_key,
@@ -1105,3 +1126,4 @@ async def _export_native_gif(
             await q.message.reply_text(Texts.GIF_FILE_ERROR, do_quote=True)
         except Exception:  # noqa: BLE001, S110
             pass
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)

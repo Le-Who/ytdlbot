@@ -6,6 +6,8 @@ set -eu
 : "${BOT_IMAGE:?BOT_IMAGE is required}"
 : "${COMPOSE_PROJECT:?COMPOSE_PROJECT is required}"
 : "${RELEASE_DIR:=$PROJECT_ROOT/releases/$RELEASE_SHA}"
+: "${DEPLOY_STATE_DIR:=$PROJECT_ROOT/.deploy}"
+: "${PYTHON_BIN:=python3}"
 : "${DEPLOY_MIN_FREE_BYTES:=1073741824}"
 : "${DF_BIN:=df}"
 
@@ -87,7 +89,8 @@ expected_files=$(printf '%s\n' \
   './scripts/bootstrap-production.sh' \
   './scripts/deploy-release.sh' \
   './scripts/preflight-production.sh' \
-  './scripts/rollback-release.sh' |
+  './scripts/rollback-release.sh' \
+  './scripts/telegram-media-mounts.py' |
   LC_ALL=C sort)
 [ "$actual_files" = "$expected_files" ] ||
   fail "Release payload violates the file allowlist."
@@ -158,9 +161,20 @@ tg_api_volume=$(docker inspect --format \
 
 BOOTSTRAP_MODE=check "$RELEASE_DIR/scripts/bootstrap-production.sh"
 
+telegram_media_overlay="$DEPLOY_STATE_DIR/telegram-media.override.yml"
+[ "$DEPLOY_STATE_DIR" = "$PROJECT_ROOT/.deploy" ] ||
+  fail "Deployment state must remain inside the verified project."
+set --
+if [ -e "$telegram_media_overlay" ] || [ -L "$telegram_media_overlay" ]; then
+  [ -f "$telegram_media_overlay" ] && [ ! -L "$telegram_media_overlay" ] ||
+    fail "Telegram media mount override is unavailable or unsafe."
+  "$PYTHON_BIN" "$RELEASE_DIR/scripts/telegram-media-mounts.py" check \
+    "$PROJECT_ROOT" "$COMPOSE_PROJECT" "$RELEASE_SHA"
+  set -- -f "$telegram_media_overlay"
+fi
 BOT_IMAGE="$BOT_IMAGE" APP_RELEASE="$RELEASE_SHA" \
   docker compose -p "$COMPOSE_PROJECT" --project-directory "$PROJECT_ROOT" \
-  -f "$RELEASE_DIR/docker-compose.yml" \
+  -f "$RELEASE_DIR/docker-compose.yml" "$@" \
   config --quiet >/dev/null
 
 printf 'Production preflight passed for %s (%s).\n' \

@@ -61,6 +61,13 @@ Local Bot API, Redis, or provider services.
 Host Caddy forwards the bot's public origin to `127.0.0.1:8000`. Redis and
 Local Bot API use their service names on the Compose network.
 
+An explicitly enabled Telegram media override gives the bot read-only access to
+its own downloaded `animations` and `videos` directories. The bot uses those
+bytes to export a GIF when it only has a Telegram file ID. The Local Bot API
+keeps ownership of its session volume. Normal releases and rollbacks preserve
+the enabled mounts and replace only the bot. See the
+[maintenance procedure](bootstrap-production.md#telegram-downloaded-media-access).
+
 ### Bootstrap-only volume migration
 
 Adding the media/state mounts and attaching the shared media path to Local Bot API

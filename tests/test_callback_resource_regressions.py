@@ -17,7 +17,7 @@ from app.core import state
 from app.core.job_store import DeliveryOutcome, JobStore, delivery_job_context
 from app.core.media_cache import CachedDelivery, MediaCache
 from app.core.models import DownloadContext
-from app.core.policy import DECIMAL_MB, MAX_GIF_SOURCE_BYTES
+from app.core.policy import DECIMAL_MB, MAX_GIF_SOURCE_BYTES, MAX_NATIVE_GIF_BYTES
 from app.core.storage.memory import MemoryStorage
 from app.core.texts import Texts
 from app.services.media.delivery import DeliveryAsset, TelegramDelivery
@@ -615,3 +615,54 @@ async def test_invalid_slideshow_mode_never_starts_media_work(
     await handler(update, context)
 
     assert work == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_fits", [True, False])
+async def test_existing_gif_button_reencodes_oversize_gif_and_skips_uncapped_cache(
+    export_state, tmp_path, monkeypatch, output_fits
+):
+    source = tmp_path / "old.gif"
+    with source.open("wb") as stream:
+        stream.write(b"GIF89a")
+        stream.truncate(MAX_NATIVE_GIF_BYTES + 1)
+    token = "existing-button"
+    output = tmp_path / "converted.gif"
+
+    async def convert(path):
+        assert Path(path) == source
+        with output.open("wb") as stream:
+            stream.write(b"GIF89a-capped")
+            if not output_fits:
+                stream.truncate(MAX_NATIVE_GIF_BYTES + 1)
+        return str(output)
+
+    conversion = AsyncMock(side_effect=convert)
+    monkeypatch.setattr(
+        "app.services.converter.MediaConverter.convert_to_native_gif", conversion
+    )
+    bot = SimpleNamespace(
+        send_document=AsyncMock(
+            return_value=SimpleNamespace(
+                message_id=8, document=SimpleNamespace(file_id="capped-document")
+            )
+        )
+    )
+    update, context = gif_callback(token, bot)
+    update.callback_query.data = f"giffile|{token}"
+    message = update.callback_query.message
+    cache_key, telegram_source = callbacks._gif_source_cache_key(message, token)
+    state.remember_sent_media_source(telegram_source, source)
+    await state.gifdoc_cache.set(cache_key, "old-oversize-document")
+    await callbacks.on_save_as_gif_file(update, context)
+
+    if output_fits:
+        document = bot.send_document.call_args.kwargs["document"]
+        assert document.input_file_content == b"GIF89a-capped"
+        await callbacks.on_save_as_gif_file(update, context)
+        assert bot.send_document.call_args.kwargs["document"] == "capped-document"
+    else:
+        bot.send_document.assert_not_awaited()
+    conversion.assert_awaited_once_with(str(source))
+    assert not output.exists()
+    assert source.stat().st_size == MAX_NATIVE_GIF_BYTES + 1

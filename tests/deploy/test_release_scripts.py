@@ -209,6 +209,7 @@ fi
         "bootstrap-production.sh",
         "preflight-production.sh",
         "rollback-release.sh",
+        "telegram-media-mounts.py",
     ):
         _write_executable(scripts / name, "#!/bin/sh\nexit 0\n")
 
@@ -301,6 +302,7 @@ def fake_host(tmp_path: Path) -> FakeHost:
         "deploy-release.sh",
         "preflight-production.sh",
         "rollback-release.sh",
+        "telegram-media-mounts.py",
     ):
         source = ROOT / "scripts" / name
         target = script_dir / name

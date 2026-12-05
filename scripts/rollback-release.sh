@@ -112,10 +112,19 @@ cd "$PROJECT_ROOT"
 export BOT_IMAGE="$previous_image"
 export ROLLBACK_BOT_IMAGE="$previous_image"
 export APP_RELEASE="$previous_release"
-docker compose -p "$COMPOSE_PROJECT" \
-  -f "$PROJECT_ROOT/docker-compose.yml" \
-  -f "$previous_override" \
-  up -d --no-deps --no-build bot
+telegram_media_overlay="$DEPLOY_STATE_DIR/telegram-media.override.yml"
+set -- -f "$PROJECT_ROOT/docker-compose.yml"
+if [ -e "$telegram_media_overlay" ] || [ -L "$telegram_media_overlay" ]; then
+  [ -f "$telegram_media_overlay" ] && [ ! -L "$telegram_media_overlay" ] ||
+    fail "Telegram media mount override is unavailable or unsafe."
+  set -- "$@" -f "$telegram_media_overlay"
+  docker compose -p "$COMPOSE_PROJECT" "$@" -f "$previous_override" \
+    up -d --no-deps --no-build bot >/dev/null 2>&1 ||
+    fail "Bot rollback with Telegram media mounts failed."
+else
+  docker compose -p "$COMPOSE_PROJECT" "$@" -f "$previous_override" \
+    up -d --no-deps --no-build bot
+fi
 
 attempt=1
 while [ "$attempt" -le "$DEPLOY_HEALTH_ATTEMPTS" ]; do

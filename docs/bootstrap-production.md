@@ -45,3 +45,30 @@ operation. Updating the existing PO-token sidecar image uses the scoped
 [dependency maintenance procedure](deployment.md#media-proxies-and-po-token-sidecar-maintenance),
 including the project lock, version check, and captured rollback image. The
 routine release command stays bot-only with `--no-deps --no-build`.
+
+## Telegram downloaded media access
+
+After deploying a release that includes the media driver, run **Verify and
+Deploy Immutable Release** manually on `vps`. Supply the exact SHA reported by
+production readiness and select `telegram_media_mode=enable`. The workflow
+checks the deployed driver's SHA and acquires the normal production lock.
+
+The driver checks the two existing Telegram media directories and uses Docker
+volume subpaths to mount them read-only inside the bot. The Docker Engine and
+Compose must support `volume.subpath`. The directories must allow group read
+and traversal, with the same non-root group. The driver does not change their
+permissions. It recreates only the bot on its existing image and checks the
+mounts and readiness. It then rehearses rollback to the same image with the
+mounts disabled, verifies readiness, and reapplies the mounts. A failed
+activation restores and verifies the preceding mount state.
+
+After enable succeeds, use an existing Telegram animation that predates the
+release to verify **Файлом (.gif)**. The driver verifies mount scope and
+permissions. The Telegram check verifies that Local Bot API can retrieve the
+old file ID and that the bot sends a GIF document.
+
+Use `telegram_media_mode=verify` to check the active mount state without
+recreating the bot. Use `telegram_media_mode=disable` with the active SHA to
+remove the override and check readiness on the same image. If the enable job is
+forcibly terminated, inspect its run before another activation. The driver
+checks that the override and running mounts agree before acting.

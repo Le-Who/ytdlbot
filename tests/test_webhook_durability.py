@@ -905,7 +905,11 @@ async def test_cached_gif_network_error_is_uncertain_without_generated_fallback(
     bot.send_document = AsyncMock(side_effect=NetworkError("upload disconnected"))
     update, context = gif_callback(token, bot)
     monkeypatch.setattr(state, "link_cache", AsyncCache())
-    monkeypatch.setattr(state, "gifdoc_cache", AsyncCache({f"gifdoc:{token}": "fid"}))
+    monkeypatch.setattr(
+        state,
+        "gifdoc_cache",
+        AsyncCache({callbacks._gif_document_cache_key(f"gifdoc:{token}"): "fid"}),
+    )
     monkeypatch.setattr(state, "file_cache", ForbiddenFileCache())
 
     with delivery_job_context(store, claimed.id, owner_id="worker-a"):
@@ -953,7 +957,11 @@ async def test_cached_gif_receipt_write_failure_propagates_without_regeneration(
     )
     monkeypatch.setattr(state, "link_cache", AsyncCache())
     monkeypatch.setattr(
-        state, "gifdoc_cache", AsyncCache({f"gifdoc:{token}": "cached-fid"})
+        state,
+        "gifdoc_cache",
+        AsyncCache(
+            {callbacks._gif_document_cache_key(f"gifdoc:{token}"): "cached-fid"}
+        ),
     )
     monkeypatch.setattr(state, "file_cache", file_cache)
     monkeypatch.setattr(
@@ -1111,7 +1119,9 @@ async def test_rejected_cached_gif_is_recorded_failed_then_generated_once(
         side_effect=[BadRequest("wrong file identifier"), sent]
     )
     update, context = gif_callback(token, bot)
-    gifdoc_cache = AsyncCache({f"gifdoc:{token}": "stale-file-id"})
+    gifdoc_cache = AsyncCache(
+        {callbacks._gif_document_cache_key(f"gifdoc:{token}"): "stale-file-id"}
+    )
     monkeypatch.setattr(state, "link_cache", AsyncCache())
     monkeypatch.setattr(state, "gifdoc_cache", gifdoc_cache)
     monkeypatch.setattr(state, "file_cache", {token: str(gif_path)})
@@ -1123,7 +1133,10 @@ async def test_rejected_cached_gif_is_recorded_failed_then_generated_once(
     key = f"gif-document:42:gifdoc:{token}"
     assert await store.delivery_outcome("807", item_key=key) is DeliveryOutcome.SUCCESS
     assert bot.send_document.await_count == 2
-    assert gifdoc_cache[f"gifdoc:{token}"] == "replacement-file-id"
+    assert (
+        gifdoc_cache[callbacks._gif_document_cache_key(f"gifdoc:{token}")]
+        == "replacement-file-id"
+    )
 
 
 @pytest.mark.asyncio

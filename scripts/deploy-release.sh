@@ -268,7 +268,16 @@ cp "$RELEASE_DIR/docker-compose.yml" "$candidate_tmp"
 
 export APP_RELEASE="$RELEASE_SHA"
 export BOT_IMAGE
-docker compose -p "$COMPOSE_PROJECT" up -d --no-deps --no-build bot
+telegram_media_overlay="$DEPLOY_STATE_DIR/telegram-media.override.yml"
+if [ -e "$telegram_media_overlay" ] || [ -L "$telegram_media_overlay" ]; then
+  [ -f "$telegram_media_overlay" ] && [ ! -L "$telegram_media_overlay" ] ||
+    fail "Telegram media mount override is unavailable or unsafe."
+  docker compose -p "$COMPOSE_PROJECT" -f "$PROJECT_ROOT/docker-compose.yml" \
+    -f "$telegram_media_overlay" up -d --no-deps --no-build bot >/dev/null 2>&1 ||
+    fail "Bot activation with Telegram media mounts failed."
+else
+  docker compose -p "$COMPOSE_PROJECT" up -d --no-deps --no-build bot
+fi
 
 check_ready() {
   ready_url=$1

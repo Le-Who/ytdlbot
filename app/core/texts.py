@@ -128,6 +128,7 @@ class Texts:
     BTN_SAVE_GIF_DONE = "✅ .gif файл отправлен"
     GIF_FILE_PREPARING_TOAST = "Конвертирую в нативный .gif, подождите..."
     GIF_FILE_ERROR = "⚠️ Ошибка конвертации. Попробуйте ещё раз."
+    GIF_FILE_TOO_LARGE = "Исходный файл слишком большой для экспорта в GIF."
     GIF_FILE_QUEUE_TOAST = "Сервер занят, добавляю в очередь..."
 
     SLIDESHOW_DETECTED = "🖼 <b>{title}</b>\n📸 Это фотоальбом (TikTok Slideshow)"

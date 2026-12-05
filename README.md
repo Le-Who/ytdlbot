@@ -78,8 +78,14 @@ cookies, a proxy, payment, or manual CAPTCHA. See
 - TikTok keeps a lightweight reserve resolver running while a selected yt-dlp
   source downloads, so a failed transfer can use the ready fallback. A successful
   native download is not held up by that reserve lookup.
-- Video, audio, photo, animation, document, mixed album, MP3, MP4, GIF-file, and
-  explicit slideshow delivery paths.
+- Video, audio, photo, animation, document, mixed album, MP3, MP4, and explicit
+  slideshow delivery paths. To save a standalone Telegram animation or video
+  as a GIF, tap **Файлом (.gif)** below it. The bot replies with a `.gif`
+  document you can download. GIF export accepts source files up to 50 MiB.
+  The bot temporarily keeps eligible uploads for export. If that copy expires
+  and Telegram cannot supply the source, a previously generated GIF can still
+  be reused while its Telegram file ID remains cached. The cloud Bot API can
+  retrieve source files up to 20 MB after the retained copy expires.
 - Cancellation-safe queue leases and supervised yt-dlp, gallery-dl, ffmpeg, and
   ffprobe process groups.
 - Durable SQLite WAL inbox with `update_id` deduplication, job recovery, delivery

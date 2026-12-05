@@ -1,5 +1,6 @@
 """Successful sends retain a non-owning identity binding for cloud GIF exports."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,11 +13,15 @@ from test_callback_resource_regressions import gif_callback
 
 from app.bot import callbacks
 from app.core import state
+from app.core.cache import FileTTLCache
 from app.core.media_cache import CachedDelivery, MediaCache
 from app.core.resource_budget import DiskBudget
 from app.core.storage.memory import MemoryStorage
+from app.core.utils import safe_remove
+from app.services.converter import MediaConverter
 from app.services.media.delivery import DeliveryAsset, TelegramDelivery
 from app.services.media.models import (
+    DeliveryStatus,
     DeliveryTarget,
     MediaCandidate,
     MediaItem,
@@ -106,14 +111,7 @@ async def send_source(
     item = MediaItem("source", MediaKind.VIDEO, "")
     media = DeliveryAsset(item, path)
     if materialized:
-        reservation = await DiskBudget(path.parent).reserve(path.stat().st_size)
-        reservation.bind(path)
-        media = MaterializedItem(
-            (path,),
-            path.stat().st_size,
-            MediaCandidate("source", "https://cdn.example.com/video", items=(item,)),
-            reservation,
-        )
+        media = await materialize_video(path)
     receipt = await delivery.deliver(
         media,
         DeliveryTarget("42"),
@@ -122,6 +120,22 @@ async def send_source(
     if materialized:
         await media.release()
     return receipt
+
+
+async def materialize_video(path):
+    size = path.stat().st_size
+    reservation = await DiskBudget(path.parent).reserve(size)
+    reservation.bind(path)
+    return MaterializedItem(
+        (path,),
+        size,
+        MediaCandidate(
+            "source",
+            "https://cdn.example.com/video",
+            items=(MediaItem("source", MediaKind.VIDEO, ""),),
+        ),
+        reservation,
+    )
 
 
 async def export(env, mode, *, identity=1, token="shared"):
@@ -149,6 +163,122 @@ def sparse_source(path, header=b"clip", size=25_000_000):
         output.truncate(size)
 
 
+@pytest.mark.parametrize(
+    ("local_mode", "expire_during_export"),
+    [(False, False), (True, False), (True, True)],
+    ids=["cloud", "local-api", "cache-expiry-during-export"],
+)
+async def test_pipeline_upload_exports_gif_after_owned_source_is_released(
+    binding_env, tmp_path, monkeypatch, local_mode, expire_during_export
+):
+    source = tmp_path / "pipeline.gif.mp4"
+    sparse_source(source)
+    clock = [0.0]
+    cache = FileTTLCache(10, 60, timer=lambda: clock[0], on_eviction=safe_remove)
+    monkeypatch.setattr(state, "file_cache", cache)
+    monkeypatch.setattr(
+        callbacks, "TELEGRAM_LOCAL_ENDPOINT", "http://tg-api:8081" if local_mode else ""
+    )
+    bot = binding_env.bot
+    bot.send_document = AsyncMock(
+        return_value=SimpleNamespace(message_id=8, document=None)
+    )
+    bot.get_file = AsyncMock(side_effect=BadRequest("server-only file"))
+    sent = gif_callback("unused", bot)[0].callback_query.message
+    sent.animation = None
+    sent.video = Video("sent", "unique", 1, 1, 1, file_size=25_000_000)
+    bot.send_video = AsyncMock(return_value=sent)
+    media = await materialize_video(source)
+    delivery = TelegramDelivery(bot, media_dir=tmp_path, local_mode=local_mode)
+    request = build_media_request("https://x.com/user/status/123456789", kind="video")
+
+    try:
+        receipt = await delivery.deliver(media, DeliveryTarget("42"), request=request)
+    finally:
+        await media.release(delete=True)
+    assert receipt.success
+    assert not source.exists()
+    (retained,) = [path for path in tmp_path.rglob("*") if path.is_file()]
+
+    if expire_during_export:
+        convert = MediaConverter.convert_to_native_gif
+
+        async def convert_after_expiry(path):
+            clock[0] = 61
+            cache.expire()
+            assert not retained.exists()
+            return await convert(path)
+
+        monkeypatch.setattr(
+            MediaConverter, "convert_to_native_gif", convert_after_expiry
+        )
+
+    keyboard = bot.send_video.call_args.kwargs["reply_markup"]
+    assert keyboard is not None, "eligible pipeline upload needs a GIF export button"
+    button = next(
+        button
+        for row in keyboard.inline_keyboard
+        for button in row
+        if button.callback_data.startswith("m2|giffile|")
+    )
+    update, context = gif_callback("unused", bot)
+    update.callback_query.data = button.callback_data
+    update.callback_query.message = sent
+    await callbacks.on_save_as_gif_file(update, context)
+
+    bot.send_document.assert_awaited_once()
+    assert (
+        bot.send_document.call_args.kwargs["document"].input_file_content == b"GIF89a"
+    )
+    bot.get_file.assert_not_awaited()
+    ((_, size, header),) = binding_env.conversions
+    assert (size, header) == (25_000_000, b"clip")
+    assert [path for path in tmp_path.rglob("*") if path.is_file()] == (
+        [] if expire_during_export else [retained]
+    )
+
+    clock[0] = 61
+    cache.expire()
+    assert not retained.exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (BadRequest("rejected"), DeliveryStatus.FAILED),
+        (NetworkError("uncertain"), DeliveryStatus.UNCERTAIN),
+        (asyncio.CancelledError(), None),
+    ],
+    ids=["rejected", "uncertain", "cancelled"],
+)
+async def test_unconfirmed_pipeline_upload_does_not_retain_source(
+    binding_env, tmp_path, monkeypatch, error, status
+):
+    source = tmp_path / "pipeline.gif.mp4"
+    sparse_source(source)
+    cache = FileTTLCache(10, 60, on_eviction=safe_remove)
+    monkeypatch.setattr(state, "file_cache", cache)
+    binding_env.bot.send_video = AsyncMock(side_effect=error)
+    delivery = TelegramDelivery(binding_env.bot, media_dir=tmp_path, local_mode=True)
+    media = await materialize_video(source)
+
+    try:
+        if status is None:
+            with pytest.raises(asyncio.CancelledError):
+                await delivery.deliver(media, DeliveryTarget("42"))
+        else:
+            receipt = await delivery.deliver(media, DeliveryTarget("42"))
+            assert receipt.items[0].status is status
+        binding_env.bot.send_video.assert_awaited_once()
+        assert source.exists()
+    finally:
+        await media.release(delete=True)
+
+    assert not list(tmp_path.rglob("*.mp4"))
+    assert not cache
+    assert not state.sent_media_sources
+
+
 @pytest.mark.parametrize("mode", ["animation", "native"])
 @pytest.mark.parametrize("local_mode", [False, True], ids=["cloud", "local-api"])
 @pytest.mark.parametrize("materialized", [False, True], ids=["legacy", "pipeline"])
@@ -165,7 +295,10 @@ async def test_confirmed_local_source_exports_above_cloud_getfile_limit(
 
     await export(env, mode)
 
-    assert env.conversions == [(source, 25_000_000, b"clip")]
+    ((converted_source, size, header),) = env.conversions
+    assert (size, header) == (25_000_000, b"clip")
+    if not materialized:
+        assert converted_source == source
     assert env.bot.get_attempts == []
     assert env.bot.outputs == ["animation" if mode == "animation" else "document"]
     assert source.stat().st_size == 25_000_000

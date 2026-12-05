@@ -20,6 +20,7 @@ from telegram import (
     InputMediaPhoto,
     InputMediaVideo,
 )
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from app.core.job_store import (
@@ -29,7 +30,8 @@ from app.core.job_store import (
     record_current_delivery,
 )
 from app.core.metrics import metrics
-from app.core.policy import DECIMAL_MB
+from app.core.policy import DECIMAL_MB, MAX_GIF_SOURCE_BYTES
+from app.core.utils import safe_remove
 
 from .models import (
     DeliveredItem,
@@ -59,6 +61,7 @@ class DeliveryAsset:
     source: MediaSource | None
     item_index: int | None = None
     size_bytes: int | None = None
+    pipeline_owned: bool = False
 
     def __post_init__(self) -> None:
         if self.item_index is not None and self.item_index < 0:
@@ -72,6 +75,7 @@ class _PreparedAsset:
     asset: DeliveryAsset
     source: MediaSource
     cached: CachedDelivery | None = None
+    size_bytes: int | None = None
 
 
 class TelegramDelivery:
@@ -300,7 +304,9 @@ class TelegramDelivery:
         if isinstance(prepared, DeliveredItem):
             return prepared
         try:
-            message = await self._send_single(prepared, target, options)
+            message = await self._send_single(
+                prepared, target, options, request=request
+            )
         except RetryAfter as error:
             return self._failure(asset, DeliveryStatus.FAILED, error, "rate_limited")
         except BadRequest as error:
@@ -310,7 +316,9 @@ class TelegramDelivery:
                 if isinstance(upload, DeliveredItem):
                     return upload
                 try:
-                    message = await self._send_single(upload, target, options)
+                    message = await self._send_single(
+                        upload, target, options, request=request
+                    )
                 except RetryAfter as retry_error:
                     return self._failure(
                         asset, DeliveryStatus.FAILED, retry_error, "rate_limited"
@@ -452,7 +460,9 @@ class TelegramDelivery:
             if cached is not None:
                 try:
                     if str(cached.telegram_type) == asset.item.kind.value:
-                        return _PreparedAsset(asset, cached.file_id, cached)
+                        return _PreparedAsset(
+                            asset, cached.file_id, cached, size_bytes=asset.size_bytes
+                        )
                 except Exception:  # noqa: BLE001
                     self._log_cache_failure("decode", asset)
                 await self._evict(request, asset)
@@ -478,24 +488,36 @@ class TelegramDelivery:
                 ValueError(f"media exceeds the {limit}-byte delivery limit"),
                 "file_too_large",
             )
-        return _PreparedAsset(asset, asset.source)
+        return _PreparedAsset(asset, asset.source, size_bytes=size)
 
     async def _send_single(
         self,
         prepared: _PreparedAsset,
         target: DeliveryTarget,
         options: dict[str, Any],
+        *,
+        request: MediaRequest | None,
     ) -> Any:
-        kind = prepared.asset.item.kind
+        asset = prepared.asset
+        kind = asset.item.kind
         method_name, argument_name = _send_method(kind)
         method = getattr(self.bot, method_name)
-        with self._open_source(prepared) as media:
+        with ExitStack() as retained, self._open_source(prepared) as media:
+            reply_markup = options["reply_markup"]
+            retained_path = None
+            if reply_markup is None and kind in {MediaKind.ANIMATION, MediaKind.VIDEO}:
+                retained_path = self._link_pipeline_gif_source(prepared)
+                if retained_path is not None:
+                    retained.callback(safe_remove, retained_path)
+                reply_markup = self._gif_markup(
+                    prepared, target, request, retained_path
+                )
             kwargs: dict[str, Any] = {
                 "chat_id": _chat_id(target.destination),
                 argument_name: media,
                 "caption": options["caption"],
                 "parse_mode": options["parse_mode"],
-                "reply_markup": options["reply_markup"],
+                "reply_markup": reply_markup,
                 "reply_parameters": options["reply_parameters"],
                 "read_timeout": self.read_timeout,
                 "write_timeout": self.media_write_timeout,
@@ -526,8 +548,87 @@ class TelegramDelivery:
             if kind is MediaKind.VIDEO:
                 kwargs["supports_streaming"] = True
             message = await method(**kwargs)
-            self._remember_local_source(prepared, message)
+            if retained_path is not None and self._adopt_gif_source(
+                kind, message, retained_path
+            ):
+                retained.pop_all()
+            else:
+                self._remember_local_source(prepared, message)
             return message
+
+    @staticmethod
+    def _link_pipeline_gif_source(prepared: _PreparedAsset) -> str | None:
+        if (
+            not prepared.asset.pipeline_owned
+            or prepared.cached is not None
+            or prepared.size_bytes is None
+            or not 0 < prepared.size_bytes <= MAX_GIF_SOURCE_BYTES
+            or not isinstance(prepared.source, str | os.PathLike)
+        ):
+            return None
+        from app.core import state
+
+        try:
+            return state.link_gif_source(prepared.source)
+        except OSError:
+            logger.debug("Unable to link Telegram GIF source")
+            return None
+
+    def _gif_markup(
+        self,
+        prepared: _PreparedAsset,
+        target: DeliveryTarget,
+        request: MediaRequest | None,
+        retained_path: str | None,
+    ) -> Any:
+        from app.bot.keyboards import build_sent_gif_keyboard, build_video_keyboard
+        from app.core import state
+
+        asset = prepared.asset
+        size = prepared.size_bytes
+        if size is None:
+            size = asset.item.filesize_bytes
+        have_local_source = retained_path is not None or (
+            prepared.cached is not None
+            and state.local_sent_media_source(prepared.cached) is not None
+        )
+        if size is not None and (
+            size > MAX_GIF_SOURCE_BYTES
+            or (
+                size > FileSizeLimit.FILESIZE_DOWNLOAD
+                and not have_local_source
+                and not self.local_mode
+            )
+        ):
+            return None
+        if (
+            self.local_mode
+            and asset.pipeline_owned
+            and prepared.cached is None
+            and not have_local_source
+        ):
+            return None
+
+        identity = request.cache_key if request is not None else asset.item.media_id
+        token = hashlib.sha256(
+            f"{target.destination}:{identity}:{asset.item_index}".encode()
+        ).hexdigest()[:32]
+        keyboard = (
+            build_sent_gif_keyboard
+            if asset.item.kind is MediaKind.ANIMATION
+            else build_video_keyboard
+        )
+        return keyboard(token)
+
+    @staticmethod
+    def _adopt_gif_source(kind: MediaKind, message: Any, path: str) -> bool:
+        from app.core import state
+
+        try:
+            return state.retain_sent_media_source(_message_media(message, kind), path)
+        except OSError:
+            logger.debug("Unable to retain Telegram GIF source")
+            return False
 
     async def _send_group(
         self,
@@ -576,9 +677,13 @@ class TelegramDelivery:
         try:
             from app.core import state
 
-            state.remember_sent_media_source(
-                _message_media(message, prepared.asset.item.kind), source
-            )
+            media = _message_media(message, prepared.asset.item.kind)
+            current = state.local_sent_media_source(media)
+            if current is not None and Path(current).name.startswith(
+                state.RETAINED_GIF_SOURCE_PREFIX
+            ):
+                return
+            state.remember_sent_media_source(media, source)
         except Exception:  # noqa: BLE001
             logger.debug("Unable to retain Telegram source metadata")
 
@@ -639,6 +744,7 @@ class TelegramDelivery:
                 source=asset.source,
                 item_index=index,
                 size_bytes=asset.size_bytes,
+                pipeline_owned=asset.pipeline_owned,
             )
             for index, asset in enumerate(raw_assets)
         )
@@ -674,6 +780,7 @@ class TelegramDelivery:
                         if len(media.paths) == 1
                         else path.stat().st_size
                     ),
+                    pipeline_owned=True,
                 )
             )
         return tuple(assets)

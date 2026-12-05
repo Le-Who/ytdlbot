@@ -10,12 +10,19 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from cachetools import TTLCache
 from telegram import Message
+from telegram.error import BadRequest
 
 from app.bot import callbacks, group_logic
 from app.core import state
 from app.core.job_store import DeliveryOutcome, JobStore, delivery_job_context
+from app.core.media_cache import CachedDelivery, MediaCache
 from app.core.models import DownloadContext
+from app.core.policy import DECIMAL_MB, MAX_GIF_SOURCE_BYTES
 from app.core.storage.memory import MemoryStorage
+from app.core.texts import Texts
+from app.services.media.delivery import DeliveryAsset, TelegramDelivery
+from app.services.media.models import DeliveryTarget, MediaItem, MediaKind
+from app.services.media.pipeline import build_media_request
 
 
 def gif_callback(token, bot):
@@ -41,6 +48,213 @@ def export_state(monkeypatch, tmp_path):
     monkeypatch.setattr(state, "processing_gifs", set())
     monkeypatch.setattr(state, "sent_media_sources", TTLCache(100, 60))
     monkeypatch.setattr(state, "gif_file_sem", asyncio.Semaphore(1))
+
+
+@pytest.mark.parametrize("kind", [MediaKind.VIDEO, MediaKind.ANIMATION])
+@pytest.mark.parametrize("cached", [False, True], ids=["upload", "file-id"])
+async def test_delivered_mp4_offers_native_gif_file(
+    export_state, tmp_path, monkeypatch, kind, cached
+):
+    clip = tmp_path / ("clip.gif" if kind is MediaKind.VIDEO else "clip.gif.mp4")
+    clip.write_bytes(b"source MP4 bytes")
+    request = build_media_request("https://x.com/user/status/123456789", kind=kind)
+    cache = MediaCache()
+    if cached:
+        await cache.put_delivery(
+            request, bot_id="42", delivery=CachedDelivery("source", kind)
+        )
+    sent = gif_callback("unused", None)[0].callback_query.message
+    sent.animation = None
+    setattr(
+        sent, kind.value, SimpleNamespace(file_id="source", file_unique_id="unique")
+    )
+
+    async def get_file(file_id):
+        assert file_id == "source"
+        if not cached:
+            raise BadRequest("File is too big")
+
+        async def download_to_drive(path):
+            Path(path).write_bytes(clip.read_bytes())
+
+        return SimpleNamespace(download_to_drive=download_to_drive)
+
+    async def convert(path):
+        assert Path(path).read_bytes() == b"source MP4 bytes"
+        output = tmp_path / "export.gif"
+        output.write_bytes(b"GIF89a-native-export")
+        return str(output)
+
+    send_media = AsyncMock(return_value=sent)
+    send_document = AsyncMock(return_value=SimpleNamespace(message_id=8, document=None))
+    bot = SimpleNamespace(
+        **{f"send_{kind.value}": send_media},
+        get_file=get_file,
+        send_document=send_document,
+    )
+    monkeypatch.setattr(
+        "app.services.converter.MediaConverter.convert_to_native_gif", convert
+    )
+    receipt = await TelegramDelivery(
+        bot, local_mode=False, bot_id="42", media_cache=cache
+    ).deliver(
+        DeliveryAsset(MediaItem("clip", kind, ""), None if cached else clip),
+        DeliveryTarget("42"),
+        request=request,
+    )
+    assert receipt.success
+
+    keyboard = send_media.call_args.kwargs["reply_markup"]
+    assert keyboard is not None, "the delivered MP4 needs a native GIF export button"
+    button = next(
+        button
+        for row in keyboard.inline_keyboard
+        for button in row
+        if button.callback_data.startswith("m2|giffile|")
+    )
+    update, context = gif_callback("unused", bot)
+    update.callback_query.data = button.callback_data
+    update.callback_query.message = sent
+    sent.reply_markup = keyboard
+    await callbacks.on_save_as_gif_file(update, context)
+
+    send_document.assert_awaited_once()
+    upload = send_document.call_args.kwargs
+    document = upload["document"]
+    assert document.filename.endswith(".gif")
+    assert document.input_file_content == b"GIF89a-native-export"
+    assert upload["disable_content_type_detection"] is True
+    edits = sent.edit_reply_markup.await_args_list
+    assert len(edits) == 2
+    siblings = [
+        original
+        for row in keyboard.inline_keyboard
+        for original in row
+        if original.callback_data != button.callback_data
+    ]
+    if kind is MediaKind.VIDEO:
+        assert any(sibling.callback_data.startswith("m2|gif|") for sibling in siblings)
+    for edit, label in zip(
+        edits, (Texts.BTN_SAVE_GIF_WAIT, Texts.BTN_SAVE_GIF_DONE), strict=True
+    ):
+        buttons = [
+            edited
+            for row in edit.kwargs["reply_markup"].inline_keyboard
+            for edited in row
+        ]
+        assert [
+            edited for edited in buttons if edited.callback_data != button.callback_data
+        ] == siblings
+        assert [
+            edited.text
+            for edited in buttons
+            if edited.callback_data == button.callback_data
+        ] == [label]
+    assert list(tmp_path.iterdir()) == [clip]
+
+
+@pytest.mark.parametrize(
+    ("local_mode", "limit"),
+    [(False, 20 * DECIMAL_MB), (True, MAX_GIF_SOURCE_BYTES)],
+    ids=["cloud", "local-api"],
+)
+async def test_delivered_mp4_hides_export_over_known_source_limit(
+    tmp_path, local_mode, limit
+):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"source MP4 bytes")
+    sent = gif_callback("unused", None)[0].callback_query.message
+    bot = SimpleNamespace(send_animation=AsyncMock(return_value=sent))
+
+    receipt = await TelegramDelivery(
+        bot,
+        media_dir=tmp_path,
+        local_mode=local_mode,
+        max_media_bytes=limit + 1,
+        cloud_max_bytes=limit + 1,
+    ).deliver(
+        DeliveryAsset(
+            MediaItem("clip", MediaKind.ANIMATION, ""), clip, size_bytes=limit + 1
+        ),
+        DeliveryTarget("42"),
+    )
+
+    assert receipt.success
+    assert bot.send_animation.call_args.kwargs["reply_markup"] is None
+
+
+async def test_cached_media_gif_button_refuses_known_oversize_without_download(
+    export_state, monkeypatch
+):
+    monkeypatch.setattr(callbacks, "TELEGRAM_LOCAL_ENDPOINT", "")
+    kind = MediaKind.ANIMATION
+    request = build_media_request("https://x.com/user/status/123456789", kind=kind)
+    cache = MediaCache()
+    await cache.put_delivery(
+        request, bot_id="42", delivery=CachedDelivery("large-file", kind)
+    )
+    sent = gif_callback("unused", None)[0].callback_query.message
+    sent.animation = SimpleNamespace(
+        file_id="large-file", file_unique_id="large", file_size=20 * DECIMAL_MB + 1
+    )
+    bot = SimpleNamespace(
+        send_animation=AsyncMock(return_value=sent),
+        get_file=AsyncMock(),
+        send_document=AsyncMock(),
+    )
+    receipt = await TelegramDelivery(
+        bot, local_mode=False, bot_id="42", media_cache=cache
+    ).deliver(
+        DeliveryAsset(MediaItem("clip", kind, ""), None),
+        DeliveryTarget("42"),
+        request=request,
+    )
+    assert receipt.success
+
+    keyboard = bot.send_animation.call_args.kwargs["reply_markup"]
+    update, context = gif_callback("unused", bot)
+    update.callback_query.data = keyboard.inline_keyboard[0][0].callback_data
+    update.callback_query.message = sent
+    await callbacks.on_save_as_gif_file(update, context)
+
+    sent.reply_text.assert_awaited_once_with(Texts.GIF_FILE_TOO_LARGE, do_quote=True)
+    bot.get_file.assert_not_awaited()
+    bot.send_document.assert_not_awaited()
+
+
+async def test_downloaded_native_gif_is_exported_byte_for_byte(
+    export_state, tmp_path, monkeypatch
+):
+    native_gif = bytes.fromhex(
+        "47494638396101000100800000000000ffffff21f9040100000000"
+        "2c00000000010001000002024401003b"
+    )
+
+    async def download_to_drive(path):
+        assert Path(path).suffix == ".mp4"
+        Path(path).write_bytes(native_gif)
+
+    bot = SimpleNamespace(
+        get_file=AsyncMock(
+            return_value=SimpleNamespace(download_to_drive=download_to_drive)
+        ),
+        send_document=AsyncMock(
+            return_value=SimpleNamespace(message_id=8, document=None)
+        ),
+    )
+    convert = AsyncMock(side_effect=AssertionError("native GIF must not be converted"))
+    monkeypatch.setattr(
+        "app.services.converter.MediaConverter.convert_to_native_gif", convert
+    )
+    update, context = gif_callback("source", bot)
+    await callbacks.on_save_as_gif_file(update, context)
+
+    convert.assert_not_awaited()
+    bot.send_document.assert_awaited_once()
+    assert (
+        bot.send_document.call_args.kwargs["document"].input_file_content == native_gif
+    )
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio

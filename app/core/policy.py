@@ -3,6 +3,7 @@ from app.core.config import MAX_MEDIA_FILE_MB
 __all__ = ["DECIMAL_MB", "max_media_file_bytes", "size_allowed"]
 
 DECIMAL_MB = 1_000_000
+MAX_GIF_SOURCE_BYTES = 50 * 1024 * 1024
 
 
 def max_media_file_bytes(*, limit_mb: int = MAX_MEDIA_FILE_MB) -> int:

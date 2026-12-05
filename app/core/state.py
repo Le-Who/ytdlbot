@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -115,6 +116,7 @@ inflight_parsing: TTLCache = TTLCache(maxsize=100, ttl=600)
 file_cache: FileTTLCache = FileTTLCache(
     maxsize=30, ttl=LINK_TTL_MINUTES * 60, on_eviction=safe_remove
 )
+RETAINED_GIF_SOURCE_PREFIX = "media_gif_source_"
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +149,23 @@ def remember_sent_media_source(media: Any, path: str | os.PathLike[str]) -> None
     source = _SentMediaSource(resolved, _source_version(resolved))
     for key in _telegram_source_keys(media):
         sent_media_sources[key] = source
+
+
+def link_gif_source(path: str | os.PathLike[str]) -> str:
+    source = Path(path)
+    link = source.with_name(
+        f"{RETAINED_GIF_SOURCE_PREFIX}{uuid.uuid4().hex}{source.suffix}"
+    )
+    os.link(source, link)
+    return str(link)
+
+
+def retain_sent_media_source(media: Any, path: str) -> bool:
+    if not _telegram_source_keys(media):
+        return False
+    remember_sent_media_source(media, path)
+    file_cache[Path(path).name] = path
+    return True
 
 
 def local_sent_media_source(media: Any) -> str | None:

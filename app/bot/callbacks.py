@@ -5,6 +5,7 @@ import logging
 import os
 import tempfile
 import uuid
+from pathlib import Path
 from typing import Any
 
 from telegram import (
@@ -15,6 +16,7 @@ from telegram import (
     Message,
     Update,
 )
+from telegram.constants import FileSizeLimit
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import ContextTypes
 
@@ -33,6 +35,7 @@ from app.core.config import (
     BASE_URL,
     ENABLE_TELEGRAM_UPLOAD,
     LINK_TTL_MINUTES,
+    TELEGRAM_LOCAL_ENDPOINT,
     TEMP_DIR,
 )
 from app.core.job_store import (
@@ -44,6 +47,7 @@ from app.core.job_store import (
 )
 from app.core.logging import set_correlation_id
 from app.core.models import DownloadContext
+from app.core.policy import MAX_GIF_SOURCE_BYTES
 from app.core.process import process_owner_scope, process_supervisor
 from app.core.texts import Texts
 from app.core.utils import (
@@ -96,7 +100,15 @@ async def _recover_telegram_gif_source(
     """Track a unique source before its download can fail or be cancelled."""
     local_source = state.local_sent_media_source(telegram_source)
     if local_source is not None:
-        return local_source
+        if not Path(local_source).name.startswith(state.RETAINED_GIF_SOURCE_PREFIX):
+            return local_source
+        try:
+            local_copy = state.link_gif_source(local_source)
+        except OSError:
+            pass
+        else:
+            owned_paths.append(local_copy)
+            return local_copy
     tg_file = await bot.get_file(telegram_source.file_id)
     descriptor, path = tempfile.mkstemp(prefix="gif_src_", suffix=".mp4", dir=TEMP_DIR)
     os.close(descriptor)
@@ -902,6 +914,36 @@ async def on_save_as_gif_file(
             safe_remove(owned_path)
 
 
+async def _set_gif_export_button(q: Any, token: str, label: str) -> None:
+    original = getattr(q.message, "reply_markup", None)
+    button = InlineKeyboardButton(
+        label, callback_data=encode_callback_data("giffile", token)
+    )
+    keyboard = (
+        [
+            [
+                button if original_button.callback_data == q.data else original_button
+                for original_button in row
+            ]
+            for row in original.inline_keyboard
+        ]
+        if isinstance(original, InlineKeyboardMarkup)
+        else [[button]]
+    )
+    try:
+        await q.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(keyboard))
+    except Exception as error:  # noqa: BLE001
+        logger.debug("GIF export button update failed: %s", error)
+
+
+def _is_native_gif(path: str) -> bool:
+    try:
+        with open(path, "rb") as source:
+            return source.read(6) in {b"GIF87a", b"GIF89a"}
+    except OSError:
+        return False
+
+
 async def _export_native_gif(
     q: Any,
     context: ContextTypes.DEFAULT_TYPE,
@@ -923,27 +965,10 @@ async def _export_native_gif(
     except Exception:  # noqa: BLE001, S110
         pass
 
-    try:
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-
-        from app.bot.keyboards import build_sent_gif_keyboard
-
-        spinner_kb = InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        Texts.BTN_SAVE_GIF_WAIT,
-                        callback_data=encode_callback_data("giffile", token),
-                    )
-                ]
-            ]
-        )
-        await q.message.edit_reply_markup(reply_markup=spinner_kb)
-    except Exception as e:  # noqa: BLE001
-        logger.debug("Spinner button update failed: %s", e)
-
     cached_doc_id = await state.gifdoc_cache.get(cache_key)
-    if cached_doc_id and isinstance(cached_doc_id, str):
+    has_cached_doc = isinstance(cached_doc_id, str) and bool(cached_doc_id)
+    if has_cached_doc:
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_WAIT)
         outcome, _ = await _send_gif_document_durable(
             context.bot,
             delivery_key,
@@ -959,21 +984,27 @@ async def _export_native_gif(
         if outcome is DeliveryOutcome.FAILED:
             logger.warning("Cached gif file_id was rejected, regenerating")
         else:
-            try:
-                done_kb = InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton(
-                                Texts.BTN_SAVE_GIF_DONE,
-                                callback_data=encode_callback_data("giffile", token),
-                            )
-                        ]
-                    ]
-                )
-                await q.message.edit_reply_markup(reply_markup=done_kb)
-            except Exception:  # noqa: BLE001, S110
-                pass
+            await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_DONE)
             return
+
+    telegram_size = getattr(telegram_source, "file_size", None)
+    if (
+        isinstance(telegram_size, int)
+        and telegram_size
+        > (
+            MAX_GIF_SOURCE_BYTES
+            if TELEGRAM_LOCAL_ENDPOINT
+            else FileSizeLimit.FILESIZE_DOWNLOAD
+        )
+        and state.local_sent_media_source(telegram_source) is None
+    ):
+        await q.message.reply_text(Texts.GIF_FILE_TOO_LARGE, do_quote=True)
+        if has_cached_doc:
+            await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
+        return
+
+    if not has_cached_doc:
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_WAIT)
 
     video_path: str | None = (
         state.file_cache.get(token) if telegram_source is None else None
@@ -995,22 +1026,14 @@ async def _export_native_gif(
             await q.message.reply_text(Texts.GIF_FILE_EXPIRED, do_quote=True)
         except Exception:  # noqa: BLE001, S110
             pass
-        try:
-            from app.bot.keyboards import build_sent_gif_keyboard
-
-            await q.message.edit_reply_markup(
-                reply_markup=build_sent_gif_keyboard(token)
-            )
-        except Exception:  # noqa: BLE001, S110
-            pass
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
         return
 
     try:
         val_size = os.path.getsize(video_path)
-        if val_size > 50 * 1024 * 1024:
-            await q.answer(
-                "⚠️ Исходник слишком большой для генерации GIF (>50MB).", show_alert=True
-            )
+        if val_size > MAX_GIF_SOURCE_BYTES:
+            await q.message.reply_text(Texts.GIF_FILE_TOO_LARGE, do_quote=True)
+            await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
             return
     except OSError:
         pass
@@ -1022,11 +1045,7 @@ async def _export_native_gif(
             pass
 
     gif_path: str | None
-    if video_path.lower().endswith(".gif"):
-        logger.info(
-            "on_save_as_gif_file: bypassing FFmpeg, source is already .gif (%s)",
-            video_path,
-        )
+    if _is_native_gif(video_path):
         gif_path = video_path
     else:
         with process_owner_scope(token):
@@ -1039,6 +1058,7 @@ async def _export_native_gif(
             await q.message.reply_text(Texts.GIF_FILE_ERROR, do_quote=True)
         except Exception:  # noqa: BLE001, S110
             pass
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
         return
 
     durable_send_active = False
@@ -1064,6 +1084,8 @@ async def _export_native_gif(
                 await q.message.reply_text(Texts.GIF_FILE_ERROR, do_quote=True)
             except Exception:  # noqa: BLE001, S110
                 pass
+            if outcome is DeliveryOutcome.FAILED:
+                await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_FILE)
             return
 
         if sent is not None and sent.document:
@@ -1073,20 +1095,7 @@ async def _export_native_gif(
                 cache_key,
             )
 
-        try:
-            done_kb = InlineKeyboardMarkup(
-                [
-                    [
-                        InlineKeyboardButton(
-                            Texts.BTN_SAVE_GIF_DONE,
-                            callback_data=encode_callback_data("giffile", token),
-                        )
-                    ]
-                ]
-            )
-            await q.message.edit_reply_markup(reply_markup=done_kb)
-        except Exception:  # noqa: BLE001, S110
-            pass
+        await _set_gif_export_button(q, token, Texts.BTN_SAVE_GIF_DONE)
 
     except Exception:
         if durable_send_active:

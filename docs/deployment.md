@@ -119,8 +119,11 @@ Legacy `MAX_DL_MB` and `MAX_TG_UPLOAD_MB` are accepted only as an explicit,
 non-conflicting migration to `MAX_MEDIA_FILE_MB`. They are not separate runtime
 limits.
 
-The protected GitHub deployment job requires `VPS_HOST`, `VPS_USERNAME`,
-`VPS_SSH_KEY`, and the out-of-band verified `VPS_HOST_FINGERPRINT`. It reads the
+The protected GitHub deployment and media-maintenance jobs connect through Google
+Cloud IAP. Set the repository variables `GCP_WIF_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT`,
+`GCP_PROJECT_ID`, `GCP_VM_ZONE`, and `GCP_VM_NAME`. They use `VPS_USERNAME` and the
+production secrets `IAP_SSH_KEY` and `VPS_HOST_FINGERPRINT` to authenticate SSH
+and verify the server. The deployment job reads the
 public origin from `PUBLIC_BASE_URL`, falling back to the legacy `BASE_URL`
 secret during migration. The project root is the repository variable
 `VPS_PROJECT_PATH` when set and otherwise the fixed `/opt/ytdlbot`; it is never

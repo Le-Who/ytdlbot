@@ -163,6 +163,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      id-token: write
     concurrency:
       group: ytdlbot-production
       cancel-in-progress: false
@@ -239,6 +240,53 @@ jobs:
             printf 'COMPOSE_SHA256=%s\n' "$compose_sha"
           } > release-payload/release.manifest
 
+      - &google_auth
+        name: Authenticate to Google Cloud for IAP
+        if: github.event_name == 'workflow_dispatch' || steps.freshness.outputs.should_deploy == 'true'
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+          project_id: ${{ vars.GCP_PROJECT_ID }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - &open_iap
+        name: Open SSH tunnel through IAP
+        if: github.event_name == 'workflow_dispatch' || steps.freshness.outputs.should_deploy == 'true'
+        id: iap
+        shell: bash
+        env:
+          CLOUDSDK_AUTH_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_VM_ZONE: ${{ vars.GCP_VM_ZONE }}
+          GCP_VM_NAME: ${{ vars.GCP_VM_NAME }}
+          VPS_HOST_FINGERPRINT: ${{ secrets.VPS_HOST_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          : "${CLOUDSDK_AUTH_ACCESS_TOKEN:?missing Google Cloud access token}"
+          [[ "$VPS_HOST_FINGERPRINT" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]
+          port=22022
+          log=$(mktemp "$RUNNER_TEMP/iap-ssh.XXXXXX")
+          gcloud compute start-iap-tunnel "$GCP_VM_NAME" 22 \
+            --project="$GCP_PROJECT_ID" --zone="$GCP_VM_ZONE" \
+            --local-host-port="127.0.0.1:$port" --quiet >"$log" 2>&1 </dev/null &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..30}; do
+            kill -0 "$pid" 2>/dev/null || break
+            if grep -Fq "pid=$pid," <<< "$(ss -H -ltnp "sport = :$port")"; then
+              printf 'port=%s\npid=%s\n' "$port" "$pid" >> "$GITHUB_OUTPUT"
+              trap - EXIT
+              exit 0
+            fi
+            sleep 2
+          done
+          tail -n 8 "$log" >&2
+          exit 1
+
       - name: Prepare trusted fresh staging directory
         if: steps.freshness.outputs.should_deploy == 'true'
         uses: appleboy/ssh-action@7eaf76671a0d7eec5d98ee897acda4f968735a17
@@ -246,10 +294,10 @@ jobs:
           PROJECT_ROOT: ${{ vars.VPS_PROJECT_PATH || '/opt/ytdlbot' }}
           DEPLOY_UPLOAD_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
         with:
-          host: ${{ secrets.VPS_HOST }}
+          host: 127.0.0.1
           username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || '22' }}
+          key: ${{ secrets.IAP_SSH_KEY }}
+          port: ${{ steps.iap.outputs.port }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
           envs: PROJECT_ROOT,DEPLOY_UPLOAD_ID
           script: |
@@ -273,12 +321,12 @@ jobs:
 
       - name: Upload only allowlisted release files
         if: steps.freshness.outputs.should_deploy == 'true'
-        uses: appleboy/scp-action@8a92fcdb1eb4ffbf538b2fa286739760aac8a95b
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345
         with:
-          host: ${{ secrets.VPS_HOST }}
+          host: 127.0.0.1
           username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || '22' }}
+          key: ${{ secrets.IAP_SSH_KEY }}
+          port: ${{ steps.iap.outputs.port }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
           source: "release-payload/docker-compose.yml,release-payload/release.manifest,release-payload/scripts/bootstrap-migrate-production.sh,release-payload/scripts/bootstrap-production.sh,release-payload/scripts/deploy-release.sh,release-payload/scripts/preflight-production.sh,release-payload/scripts/rollback-release.sh,release-payload/scripts/telegram-media-mounts.py"
           target: "${{ vars.VPS_PROJECT_PATH || '/opt/ytdlbot' }}/.incoming/${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
@@ -318,10 +366,10 @@ jobs:
           GHCR_TOKEN: ${{ github.token }}
           MEDIA_PROXY_URLS_B64: ${{ steps.proxy_secret.outputs.encoded }}
         with:
-          host: ${{ secrets.VPS_HOST }}
+          host: 127.0.0.1
           username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || '22' }}
+          key: ${{ secrets.IAP_SSH_KEY }}
+          port: ${{ steps.iap.outputs.port }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
           command_timeout: 20m
           envs: PROJECT_ROOT,RELEASE_SHA,EXPECTED_BRANCH_SHA,BOT_IMAGE,COMPOSE_PROJECT,PUBLIC_BASE_URL,DEPLOY_UPLOAD_ID,GHCR_USERNAME,GHCR_TOKEN,MEDIA_PROXY_URLS_B64
@@ -424,12 +472,23 @@ jobs:
             fi
             sh "$release_dir/scripts/deploy-release.sh"
 
+      - &close_iap
+        name: Close SSH tunnel
+        if: always() && steps.iap.outputs.pid != ''
+        shell: bash
+        env:
+          TUNNEL_PID: ${{ steps.iap.outputs.pid }}
+        run: kill "$TUNNEL_PID" 2>/dev/null || true
+
   telegram-media-maintenance:
     name: Maintain read-only Telegram downloaded media
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/vps'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: ytdlbot-production
       cancel-in-progress: false
@@ -451,6 +510,9 @@ jobs:
             /|//*|*/|*//*|*/./*|*/.|*/../*|*/..|*[!A-Za-z0-9._/-]*) exit 2 ;;
           esac
 
+      - *google_auth
+      - *open_iap
+
       - name: Checkout the active release source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -470,10 +532,10 @@ jobs:
         env:
           DRIVER_SHA: ${{ steps.driver.outputs.sha256 }}
         with:
-          host: ${{ secrets.VPS_HOST }}
+          host: 127.0.0.1
           username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          port: ${{ secrets.VPS_PORT || '22' }}
+          key: ${{ secrets.IAP_SSH_KEY }}
+          port: ${{ steps.iap.outputs.port }}
           fingerprint: ${{ secrets.VPS_HOST_FINGERPRINT }}
           command_timeout: 10m
           envs: PROJECT_ROOT,COMPOSE_PROJECT,RELEASE_SHA,MEDIA_MODE,DRIVER_SHA
@@ -491,3 +553,5 @@ jobs:
             test "$(readlink -f "$driver")" = "$driver"
             test "$(sha256sum "$driver" | awk '{print $1}')" = "$DRIVER_SHA"
             python3 "$driver" "$MEDIA_MODE" "$PROJECT_ROOT" "$COMPOSE_PROJECT" "$RELEASE_SHA"
+
+      - *close_iap

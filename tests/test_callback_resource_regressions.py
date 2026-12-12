@@ -654,6 +654,9 @@ async def test_existing_gif_button_reencodes_oversize_gif_and_skips_uncapped_cac
     cache_key, telegram_source = callbacks._gif_source_cache_key(message, token)
     state.remember_sent_media_source(telegram_source, source)
     await state.gifdoc_cache.set(cache_key, "old-oversize-document")
+    await state.gifdoc_cache.set(
+        f"{cache_key}:cap:{MAX_NATIVE_GIF_BYTES}", "old-low-quality-document"
+    )
     await callbacks.on_save_as_gif_file(update, context)
 
     if output_fits:

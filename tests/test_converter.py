@@ -192,7 +192,10 @@ class TestConvertToNativeGif(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(result)
         self.assertTrue(result.endswith("_native.gif"))
-        self.assertEqual(mock_exec.call_count, 2)
+        renders = [
+            call for call in mock_exec.call_args_list if call.args[0][0] == "ffmpeg"
+        ]
+        self.assertEqual(len(renders), 2)
         mock_safe_remove.assert_called()
 
     @patch("app.services.converter.safe_remove")

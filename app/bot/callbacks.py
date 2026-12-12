@@ -83,7 +83,7 @@ def _gif_document_delivery_key(chat_id: int, cache_key: str) -> str:
 
 
 def _gif_document_cache_key(source_key: str) -> str:
-    return f"{source_key}:cap:{MAX_NATIVE_GIF_BYTES}"
+    return f"{source_key}:cap:{MAX_NATIVE_GIF_BYTES}:quality:2"
 
 
 def _gif_source_cache_key(message: Message, token: str) -> tuple[str, Any | None]:

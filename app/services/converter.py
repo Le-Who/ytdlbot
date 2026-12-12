@@ -34,6 +34,10 @@ _NATIVE_GIF_PROFILES = (
     (192, 8.0, 64),
 )
 
+_NATIVE_GIF_MAX_PROFILE = (1080, 30.0, 256)
+_NATIVE_GIF_REFINE_TRIALS = 4
+_NATIVE_GIF_TARGET_BYTES = MAX_NATIVE_GIF_BYTES * 98 // 100
+
 _TG_MAX_BYTES = int(48.5 * 1024 * 1024)
 
 _FALLBACK_AUDIO_KBPS = 128
@@ -80,7 +84,8 @@ async def _render_native_gif(
 ) -> int:
     edge, rate, colors = profile
     scale = (
-        f"fps={rate:.9f}:round=up:eof_action=pass,"
+        f"fps='if(gt(source_fps,0),min({rate:.9f},source_fps),{rate:.9f})':"
+        "round=up:eof_action=pass,"
         f"scale=w='min({edge},iw)':h='min({edge},ih)':"
         "force_original_aspect_ratio=decrease:flags=lanczos"
     )
@@ -139,6 +144,63 @@ async def _render_native_gif(
             )
             return 0
     return os.path.getsize(output) if os.path.exists(output) else 0
+
+
+async def _refine_native_gif(
+    source: str,
+    palette: str,
+    output: str,
+    trial_path: str,
+    profile: tuple[int, float, int],
+    size: int,
+    oversized_profile: tuple[int, float, int] | None,
+    metadata: dict,
+) -> None:
+    edge, rate, colors = profile
+    high_edge, high_rate, high_colors = oversized_profile or _NATIVE_GIF_MAX_PROFILE
+    source_edge = metadata.get("video_edge") or (
+        high_edge if oversized_profile else edge
+    )
+    source_rate = metadata.get("video_fps") or (
+        high_rate if oversized_profile else rate
+    )
+    edge, high_edge = min(edge, source_edge), min(high_edge, source_edge)
+    rate, high_rate = min(rate, source_rate), min(high_rate, source_rate)
+
+    rejected_edge = None
+    rejected_detail = oversized_profile is not None
+    for _ in range(_NATIVE_GIF_REFINE_TRIALS):
+        if size >= _NATIVE_GIF_TARGET_BYTES:
+            break
+
+        if edge < high_edge:
+            trial_edge = (
+                high_edge if rejected_edge is None else (edge + rejected_edge) // 2
+            )
+            if trial_edge == edge:
+                break
+            trial = (trial_edge, rate, colors)
+        else:
+            trial_rate, trial_colors = high_rate, high_colors
+            if rejected_detail:
+                trial_rate = (rate + high_rate) / 2
+                trial_colors = (colors + high_colors) // 2
+            if trial_rate - rate < 0.5 and trial_colors - colors < 8:
+                break
+            trial = (edge, trial_rate, trial_colors)
+
+        trial_size = await _render_native_gif(source, palette, trial_path, trial)
+        if trial_size == 0:
+            break
+        if trial_size <= MAX_NATIVE_GIF_BYTES:
+            os.replace(trial_path, output)
+            edge, rate, colors = trial
+            size = trial_size
+        elif trial[0] > edge:
+            rejected_edge = trial[0]
+        else:
+            _, high_rate, high_colors = trial
+            rejected_detail = True
 
 
 def find_thumbnail(video_path: str) -> str | None:
@@ -284,6 +346,8 @@ async def _probe_full_meta(video_path: str) -> dict:
     Returns a dict with keys:
         duration_s  (float | None)  — total duration in seconds
         audio_kbps  (int | None)    — audio stream bitrate in kbps
+        video_edge  (int, optional)  — longest edge in pixels
+        video_fps   (float, optional) — native frame rate
     """
     result: dict = {"duration_s": None, "audio_kbps": None}
     cmd = [
@@ -310,12 +374,20 @@ async def _probe_full_meta(video_path: str) -> dict:
         dur = fmt.get("duration")
         if dur:
             result["duration_s"] = float(dur)
-        for stream in probe.get("streams", []):
+        streams: list[dict] = probe.get("streams", [])
+        for stream in streams:
             if stream.get("codec_type") == "audio":
                 br = stream.get("bit_rate")
                 if br:
                     result["audio_kbps"] = int(br) // 1000
                 break
+        video = next(
+            (stream for stream in streams if stream.get("codec_type") == "video"), {}
+        )
+        result["video_edge"] = max(video.get("width", 0), video.get("height", 0))
+        numerator, denominator = map(int, video.get("r_frame_rate", "0/1").split("/"))
+        if denominator > 0:
+            result["video_fps"] = numerator / denominator
     except Exception as exc:  # noqa: BLE001
         logger.debug("_probe_full_meta failed for %s: %s", video_path, exc)
     return result
@@ -762,40 +834,70 @@ class MediaConverter:
         if not video_path or not os.path.exists(video_path):
             return None
 
-        palette_path = os.path.join(TEMP_DIR, f"media_{uuid.uuid4().hex}_palette.png")
-        gif_path = os.path.join(TEMP_DIR, f"media_{uuid.uuid4().hex}_native.gif")
-        succeeded = False
+        uid = uuid.uuid4().hex
+        palette_path = os.path.join(TEMP_DIR, f"media_{uid}_palette.png")
+        gif_path = os.path.join(TEMP_DIR, f"media_{uid}_native.gif")
+        trial_path = os.path.join(TEMP_DIR, f"media_{uid}_trial.gif")
+        output = None
+        have_fit = False
+        oversized_profile = None
+        metadata = None
         try:
             async with state.gif_file_sem, asyncio.timeout(_FFMPEG_TIMEOUT):
                 for profile in _NATIVE_GIF_PROFILES:
                     size = await _render_native_gif(
                         video_path, palette_path, gif_path, profile
                     )
+                    if size == 0:
+                        return None
                     if size <= MAX_NATIVE_GIF_BYTES:
-                        succeeded = size > 0
-                        return gif_path if succeeded else None
-
-                duration = (await _probe_full_meta(video_path)).get("duration_s")
-                if (
-                    isinstance(duration, int | float)
-                    and math.isfinite(duration)
-                    and duration > 0
-                ):
-                    rate = max(1 / 600, min(4.0, 1000 / duration))
+                        break
+                    oversized_profile = profile
                 else:
-                    rate = 2.0
-                size = await _render_native_gif(
-                    video_path, palette_path, gif_path, (48, rate, 32)
-                )
-                succeeded = 0 < size <= MAX_NATIVE_GIF_BYTES
-                return gif_path if succeeded else None
-        except Exception:
-            logger.exception("Native GIF conversion failed")
-            return None
+                    metadata = await _probe_full_meta(video_path)
+                    duration = metadata.get("duration_s")
+                    if (
+                        isinstance(duration, int | float)
+                        and math.isfinite(duration)
+                        and duration > 0
+                    ):
+                        rate = max(1 / 600, min(4.0, 1000 / duration))
+                    else:
+                        rate = 2.0
+                    profile = (48, rate, 32)
+                    size = await _render_native_gif(
+                        video_path, palette_path, gif_path, profile
+                    )
+                    if not 0 < size <= MAX_NATIVE_GIF_BYTES:
+                        return None
+
+                have_fit = True
+                if size < _NATIVE_GIF_TARGET_BYTES:
+                    if metadata is None:
+                        metadata = await _probe_full_meta(video_path)
+                    await _refine_native_gif(
+                        video_path,
+                        palette_path,
+                        gif_path,
+                        trial_path,
+                        profile,
+                        size,
+                        oversized_profile,
+                        metadata,
+                    )
+            output = gif_path
+        except Exception as exc:
+            if have_fit:
+                logger.warning("Native GIF refinement stopped (%s)", type(exc).__name__)
+                output = gif_path
+            else:
+                logger.exception("Native GIF conversion failed")
         finally:
             safe_remove(palette_path)
-            if not succeeded:
+            safe_remove(trial_path)
+            if output is None:
                 safe_remove(gif_path)
+        return output
 
     @staticmethod
     async def images_to_video(

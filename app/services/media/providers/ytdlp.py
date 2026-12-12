@@ -80,16 +80,7 @@ class YtDlpProvider:
             deadline=request.deadline,
             auth_scope=request.auth_scope,
         )
-        candidates = self._candidates(request, info)
-        return [
-            replace(
-                candidate,
-                sources=tuple(
-                    replace(source, proxy_key=proxy_key) for source in candidate.sources
-                ),
-            )
-            for candidate in candidates
-        ]
+        return self._candidates(request, info, proxy_key)
 
     async def _extract_on_route(
         self, request: MediaRequest, proxy: str | None
@@ -131,7 +122,7 @@ class YtDlpProvider:
         return info
 
     def _candidates(
-        self, request: MediaRequest, info: dict[str, Any]
+        self, request: MediaRequest, info: dict[str, Any], proxy_key: str | None
     ) -> list[MediaCandidate]:
         if info.get("is_live") or info.get("live_status") == "is_live":
             raise ProviderError(FailureKind.PERMANENT, "active live stream")
@@ -165,10 +156,19 @@ class YtDlpProvider:
             key=lambda fmt: (fmt.get("vcodec") == "none", _number(fmt.get("abr")) or 0),
             reverse=True,
         )
+        sources: dict[int, MediaSource] = {}
+
+        def source(fmt: dict[str, Any]) -> MediaSource:
+            key = id(fmt)
+            if key not in sources:
+                sources[key] = _source(fmt, info, proxy_key)
+            return sources[key]
+
+        duration = _number(info.get("duration"))
         candidates: list[MediaCandidate] = []
         if request.kind is MediaKind.AUDIO:
             for fmt in audio:
-                candidate = self._candidate(request, info, fmt, None)
+                candidate = self._candidate(request, duration, source, fmt)
                 if (
                     request.audio_format
                     and request.audio_format not in candidate.audio_formats
@@ -187,11 +187,13 @@ class YtDlpProvider:
             ):
                 continue
             if request.kind is MediaKind.ANIMATION or video in audio:
-                candidates.append(self._candidate(request, info, video, None))
+                candidates.append(self._candidate(request, duration, source, video))
             elif not _codec(video, "acodec"):
                 for sound in audio:
                     if not _codec(sound, "vcodec"):
-                        candidates.append(self._candidate(request, info, video, sound))
+                        candidates.append(
+                            self._candidate(request, duration, source, video, sound)
+                        )
         candidates.sort(
             key=lambda candidate: _candidate_sort_key(request, candidate), reverse=True
         )
@@ -200,12 +202,14 @@ class YtDlpProvider:
     def _candidate(
         self,
         request: MediaRequest,
-        info: dict[str, Any],
+        duration: float | None,
+        source_for: Callable[[dict[str, Any]], MediaSource],
         primary: dict[str, Any],
-        audio: dict[str, Any] | None,
+        audio: dict[str, Any] | None = None,
     ) -> MediaCandidate:
-        parts = (primary, audio) if audio is not None else (primary,)
-        sources = tuple(_source(part, info) for part in parts)
+        sources: tuple[MediaSource, ...] = (source_for(primary),)
+        if audio is not None:
+            sources += (source_for(audio),)
         variant = "+".join(source.format_id for source in sources)
         sound = audio if audio is not None else primary
         language = sound.get("language")
@@ -243,7 +247,7 @@ class YtDlpProvider:
             audio_languages=(str(language),) if language else (),
             container=container,
             filesize_bytes=None if mp3 else size,
-            duration_seconds=_number(info.get("duration")),
+            duration_seconds=duration,
             sources=sources,
             complete=True,
             mux_mode=(
@@ -376,7 +380,9 @@ def _candidate_is_mp4_compatible(candidate: MediaCandidate) -> bool:
     )
 
 
-def _source(fmt: dict[str, Any], info: dict[str, Any]) -> MediaSource:
+def _source(
+    fmt: dict[str, Any], info: dict[str, Any], proxy_key: str | None = None
+) -> MediaSource:
     url = str(fmt["url"])
     expiry = parse_qs(urlsplit(url).query).get("expire", [None])[0]
     headers = {**(info.get("http_headers") or {}), **(fmt.get("http_headers") or {})}
@@ -389,6 +395,7 @@ def _source(fmt: dict[str, Any], info: dict[str, Any]) -> MediaSource:
         filesize_bytes=_integer(fmt.get("filesize")),
         expires_at=_number(expiry),
         http_headers=tuple((str(key), str(value)) for key, value in headers.items()),
+        proxy_key=proxy_key,
         http_chunk_size=_http_chunk_size(fmt),
     )
 

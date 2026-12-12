@@ -2,6 +2,7 @@ import re
 
 from app.constants import GIF_FORMAT_ID
 from app.core.config import CONCURRENT_FRAGMENTS, POT_PROVIDER_URL
+from app.core.utils import matches_url_host
 
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -10,7 +11,7 @@ _BROWSER_UA = (
 
 
 def _is_youtube_url(url: str) -> bool:
-    return "youtube.com" in url or "youtu.be" in url
+    return matches_url_host(url, "youtube.com", "youtu.be")
 
 
 class YtDlpCLIBuilder:

@@ -6,6 +6,7 @@ import shutil
 from typing import TYPE_CHECKING, Any, Optional
 
 from app.core import state
+from app.core.utils import safe_remove
 
 if TYPE_CHECKING:
     from app.services.gallery_dl.service import SlideshowResult
@@ -43,8 +44,18 @@ class SlideshowPipeline:
         """Removes all downloaded slideshow files and their directory."""
         if not result or not result.images:
             return
-        parent_dir = os.path.dirname(result.images[0])
-        if parent_dir and os.path.isdir(parent_dir) and "slideshow_" in parent_dir:
+        if getattr(result, "loose_files", False) is True:
+            for path in result.images:
+                safe_remove(path)
+            if result.audio:
+                safe_remove(result.audio)
+            return
+        parent_dir = getattr(result, "directory", None)
+        if not isinstance(parent_dir, str):
+            parent_dir = os.path.dirname(result.images[0])
+        if os.path.basename(parent_dir).startswith("slideshow_") and os.path.isdir(
+            parent_dir
+        ):
             try:
                 shutil.rmtree(parent_dir, ignore_errors=True)
                 logger.info("Removed slideshow dir", extra={"dir": parent_dir})

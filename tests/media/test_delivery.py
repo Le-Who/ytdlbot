@@ -164,6 +164,28 @@ async def test_each_telegram_media_type_has_a_typed_receipt(
 
 
 @pytest.mark.asyncio
+async def test_album_timeout_after_upload_is_not_retryable():
+    bot = AsyncMock()
+    bot.send_media_group.side_effect = TimeoutError()
+    delivery = TelegramDelivery(bot)
+    assets = [asset(io.BytesIO(b"data"), index=index) for index in (2, 5)]
+    receipt = await delivery.deliver(assets, DeliveryTarget("42"))
+    assert receipt.status is DeliveryStatus.UNCERTAIN
+    assert not receipt.retryable_items
+    assert bot.send_media_group.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_item_indexes_rejected_before_first_send():
+    bot = AsyncMock()
+    delivery = TelegramDelivery(bot)
+    assets = [asset(io.BytesIO(b"data"), index=2) for _ in range(2)]
+    with pytest.raises(ValueError, match="unique"):
+        await delivery.deliver(assets, DeliveryTarget("42"))
+    bot.send_media_group.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_network_disconnect_is_uncertain_and_is_never_retried(tmp_path: Path):
     """Catches automatic retries that can duplicate an already accepted upload."""
     path = tmp_path / "video.mp4"

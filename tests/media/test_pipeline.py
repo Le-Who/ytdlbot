@@ -201,6 +201,31 @@ async def test_cached_file_id_is_delivered_before_any_provider_or_transport_work
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cached_kind", [MediaKind.AUDIO, MediaKind.AUTO, MediaKind.ALBUM]
+)
+async def test_cached_type_must_match_requested_video(tmp_path, cached_kind):
+    request = _request()
+    cache = MediaCache()
+    await cache.put_delivery(
+        request, bot_id="bot-1", delivery=CachedDelivery("wrong-kind", cached_kind)
+    )
+    provider = _Provider("winner", _candidate())
+    media, _ = _materialized(tmp_path, provider.candidate)
+    transport = _Transport(media)
+    transport.release.set()
+    pipeline = MediaPipeline(
+        ProviderRegistry([ProviderRoute(provider)]),
+        transport,
+        _Delivery(cache),
+        artifact_validator=AsyncMock(),
+    )
+    receipt = await pipeline.deliver(request, DeliveryTarget("123"))
+    assert receipt.items[0].telegram_type is MediaKind.VIDEO
+    assert transport.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_cache_miss_races_resolvers_then_delivers_one_valid_winner(
     tmp_path: Path,
 ):
@@ -1029,21 +1054,28 @@ async def test_album_materialization_excludes_slideshow_soundtrack(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shared_url", [False, True])
 async def test_album_selection_projects_fresh_items_and_cached_output_indexes(
     tmp_path: Path,
+    shared_url: bool,
 ):
     items = tuple(
         MediaItem(
             f"abc123:{index}",
             MediaKind.PHOTO,
-            f"https://cdn.example/{index}.jpg",
+            f"https://cdn.example/{0 if shared_url else index}.jpg",
         )
         for index in range(3)
     )
     candidate = replace(
         _candidate(items=items),
         sources=tuple(
-            MediaSource(str(index), item.url, container="jpg")
+            MediaSource(
+                str(index),
+                item.url,
+                container="jpg",
+                http_headers=(("referer", f"https://example.com/{index}"),),
+            )
             for index, item in enumerate(items)
         ),
     )
@@ -1074,6 +1106,10 @@ async def test_album_selection_projects_fresh_items_and_cached_output_indexes(
 
     selected = transport.seen_candidates[0]
     assert selected.items == (items[2], items[0])
+    assert tuple(source.http_headers for source in selected.sources) == (
+        candidate.sources[2].http_headers,
+        candidate.sources[0].http_headers,
+    )
     assert tuple(source.url for source in selected.sources) == (
         items[2].url,
         items[0].url,
@@ -1329,10 +1365,72 @@ async def test_metadata_publication_cancellation_releases_completed_artifact(
     assert not path.exists()
     assert not media_lease_path(path).exists()
     assert budget.reserved_bytes == 0
-    assert pipeline._materialized_ready == {}
-    assert pipeline._materialized_pending_users == {}
+    assert pipeline._materialize_flights.subscriber_count == 0
     assert pipeline._materialize_flights.inflight_count == 0
     assert pipeline._resolve_flights.inflight_count == 0
+
+
+@pytest.mark.asyncio
+async def test_replacement_waits_for_cancelled_materialization_to_release(tmp_path):
+    candidate = _candidate()
+    request = _request()
+    resolved = ResolvedMedia(
+        request,
+        (MediaItem("abc123", MediaKind.VIDEO, candidate.url),),
+        (candidate,),
+        "winner",
+    )
+    budget = DiskBudget(tmp_path, capacity_bytes=100)
+    started = asyncio.Event()
+    cancelling = asyncio.Event()
+    finish = asyncio.Event()
+    replacement = asyncio.Event()
+
+    class LateCache(MediaCache):
+        async def put_metadata(self, request, metadata):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelling.set()
+                    await finish.wait()
+
+    class Transport:
+        async def materialize(self, request, candidates, **kwargs):
+            name = "second" if started.is_set() else "first"
+            path = tmp_path / name
+            path.write_bytes(name.encode())
+            reservation = await budget.reserve(10, owner=name)
+            reservation.bind(path)
+            return MaterializedItem((path,), 10, candidate, reservation)
+
+    pipeline = MediaPipeline(
+        ProviderRegistry(),
+        Transport(),
+        _Delivery(LateCache()),
+        artifact_validator=AsyncMock(),
+    )
+
+    async def consume():
+        if cancelling.is_set():
+            replacement.set()
+        async with pipeline.open_materialized(request, resolved=resolved) as item:
+            return item.paths[0].read_bytes()
+
+    async with asyncio.timeout(5):
+        first = asyncio.create_task(consume())
+        await started.wait()
+        first.cancel()
+        await cancelling.wait()
+        second = asyncio.create_task(consume())
+        await replacement.wait()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await second == b"second"
+    assert budget.reserved_bytes == 0
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio
@@ -1401,7 +1499,7 @@ async def test_metadata_wait_keeps_artifact_for_remaining_subscriber(
     assert transport.calls == 1
     assert not path.exists() and not media_lease_path(path).exists()
     assert budget.reserved_bytes == 0
-    assert pipeline._materialized_ready == pipeline._materialized_pending_users == {}
+    assert pipeline._materialize_flights.subscriber_count == 0
     assert pipeline._materialize_flights.inflight_count == 0
 
 
@@ -1461,7 +1559,7 @@ async def test_completed_artifact_survives_only_until_prefetch_cleanup_is_joined
     assert cleanup_finished.is_set()
     assert not path.exists() and not media_lease_path(path).exists()
     assert budget.reserved_bytes == 0
-    assert pipeline._materialized_ready == pipeline._materialized_pending_users == {}
+    assert pipeline._materialize_flights.inflight_count == 0
 
 
 @pytest.mark.asyncio
@@ -1523,6 +1621,39 @@ async def test_selected_album_fallback_delivers_only_selected_items_in_order(
     assert await pipeline.cached_item_count(request) == 2
     assert media.disk_budget.reserved_bytes == 0
     assert not list(tmp_path.glob("media_*"))
+
+
+async def test_cache_describes_the_materialized_fallback_album(tmp_path):
+    request = _request(kind=MediaKind.AUTO)
+    first = _candidate("first")
+    items = tuple(
+        MediaItem(str(i), MediaKind.PHOTO, f"https://cdn.example/{i}.jpg")
+        for i in range(2)
+    )
+    fallback = _candidate("fallback", items=items)
+    cache = MediaCache()
+    transport = _Transport(_materialized(tmp_path, fallback)[0])
+    transport.release.set()
+
+    class Provider(_Provider):
+        async def resolve(self, request):
+            return [first, fallback]
+
+    pipeline = MediaPipeline(
+        ProviderRegistry([ProviderRoute(Provider("first"))]),
+        transport,
+        _Delivery(cache),
+        artifact_validator=AsyncMock(),
+    )
+    async with pipeline.open_materialized(request):
+        assert tuple(c.provider for c in transport.seen_candidates) == (
+            "first",
+            "fallback",
+        )
+        metadata = await cache.get_metadata(request)
+        assert metadata.item_count == 2
+        assert metadata.provider == "fallback"
+        assert metadata.kind is MediaKind.ALBUM
 
 
 @pytest.mark.parametrize("clip", ["nan", "1m2s3", "-1", "20&end=10"])
@@ -1971,6 +2102,28 @@ async def test_final_artifact_validation_accepts_expected_clip_transcode(
     )
 
     await validate_materialized_artifact(request, materialized)
+
+
+async def test_muted_animation_accepts_video_copied_from_audible_source(
+    tmp_path, monkeypatch
+):
+    request = _request(kind=MediaKind.ANIMATION)
+    source = MediaSource("18", request.canonical_url, "avc1", "mp4a")
+    candidate = replace(
+        _candidate("ytdlp"),
+        kind=MediaKind.ANIMATION,
+        has_audio=False,
+        mux_mode="mute-mp4",
+        sources=(source,),
+    )
+    materialized, _ = _materialized(tmp_path, candidate)
+    video = {"codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720}
+    probe = {"streams": [video], "format": {"format_name": "mp4", "duration": "12"}}
+    monkeypatch.setattr(pipeline_module, "_ffprobe", AsyncMock(return_value=probe))
+    await validate_materialized_artifact(request, materialized)
+    video["codec_name"] = "vp9"
+    with pytest.raises(ArtifactValidationError, match="video codec"):
+        await validate_materialized_artifact(request, materialized)
 
 
 @pytest.mark.asyncio

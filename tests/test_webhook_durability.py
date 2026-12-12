@@ -685,9 +685,9 @@ async def test_concurrent_delivery_checks_cannot_reserve_and_send_the_same_item_
     entered_send = asyncio.Event()
 
     class GatedStore(JobStore):
-        async def delivery_outcome(self, *args, **kwargs):
+        async def delivery_outcomes(self, *args, **kwargs):
             nonlocal checks
-            outcome = await super().delivery_outcome(*args, **kwargs)
+            outcome = await super().delivery_outcomes(*args, **kwargs)
             checks += 1
             if checks == 2:
                 both_checked.set()
@@ -738,6 +738,8 @@ async def test_concurrent_delivery_checks_cannot_reserve_and_send_the_same_item_
     ("error", "expected_status", "expected_outcome"),
     [
         (None, DeliveryStatus.SUCCESS, DeliveryOutcome.SUCCESS),
+        (TimeoutError(), DeliveryStatus.UNCERTAIN, DeliveryOutcome.UNCERTAIN),
+        (ConnectionResetError(), DeliveryStatus.UNCERTAIN, DeliveryOutcome.UNCERTAIN),
         (
             NetworkError("connection lost after upload"),
             DeliveryStatus.UNCERTAIN,
@@ -782,6 +784,20 @@ async def test_delivery_outcome_is_persisted_before_completion_and_not_replayed(
 
     assert replay.status is expected_status
     assert bot.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_gif_disconnect_cannot_reopen_the_send(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    await store.accept_update({"update_id": 804})
+    assert await store.claim_next("owner")
+    bot = AsyncMock()
+    bot.send_document.side_effect = ConnectionResetError()
+    with delivery_job_context(store, "804", owner_id="owner"):
+        for _ in range(2):
+            outcome, _ = await callbacks._send_gif_document_durable(bot, "gif")
+            assert outcome is DeliveryOutcome.UNCERTAIN
+    bot.send_document.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,8 @@ class TestTikTokContentClassification(unittest.TestCase):
     def test_classify_tiktok_content(self):
         test_cases = [
             ("https://www.tiktok.com/@user/video/123", "video"),
+            ("https://www.tiktok.com/@user/video/123?next=/photo/42", "video"),
+            ("https://www.tiktok.com/@user/video/123#/photo/42", "video"),
             ("http://www.tiktok.com/@user/video/123", "video"),
             ("www.tiktok.com/@user/video/123", "video"),
             ("https://www.tiktok.com/@user/photo/456", "slideshow"),

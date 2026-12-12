@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -84,8 +85,8 @@ class DrainController:
         is not checkpointed while alive. Repeated calls share the same drain.
         ``cancelled`` counts cancellation requests, not forced terminations.
         """
-        if deadline_seconds < 0:
-            raise ValueError("deadline_seconds must not be negative")
+        if not math.isfinite(deadline_seconds) or deadline_seconds < 0:
+            raise ValueError("deadline_seconds must be finite and non-negative")
         async with self._lock:
             if self._drain_task is None:
                 self._draining = True
@@ -182,14 +183,14 @@ class DurableUpdateWorker:
         maintenance_interval: float = 5 * 60,
         restart_delay: float = 1,
     ) -> None:
-        if poll_interval <= 0:
-            raise ValueError("poll_interval must be positive")
-        if lease_seconds <= 0:
-            raise ValueError("lease_seconds must be positive")
-        if maintenance_interval <= 0:
-            raise ValueError("maintenance_interval must be positive")
-        if restart_delay <= 0:
-            raise ValueError("restart_delay must be positive")
+        for name, value in (
+            ("poll_interval", poll_interval),
+            ("lease_seconds", lease_seconds),
+            ("maintenance_interval", maintenance_interval),
+            ("restart_delay", restart_delay),
+        ):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and positive")
         self.store = store
         self.drain_controller = drain_controller
         self.process_update = process_update
@@ -279,6 +280,7 @@ class DurableUpdateWorker:
     async def stop(self) -> None:
         """Share drain's cleanup budget and retain ownership of live handlers."""
         self._stop.set()
+        self.store.work_available.set()
         if self._stop_task is None:
             self._stop_task = asyncio.create_task(self._stop_once())
         await asyncio.shield(self._stop_task)
@@ -373,6 +375,7 @@ class DurableUpdateWorker:
 
     async def _run(self) -> None:
         while not self._stop.is_set():
+            self.store.work_available.clear()
             if self.drain_controller.draining:
                 await self._wait_for_poll()
                 continue
@@ -557,7 +560,9 @@ class DurableUpdateWorker:
 
     async def _wait_for_poll(self) -> None:
         try:
-            await asyncio.wait_for(self._stop.wait(), timeout=self.poll_interval)
+            await asyncio.wait_for(
+                self.store.work_available.wait(), timeout=self.poll_interval
+            )
         except TimeoutError:
             pass
 

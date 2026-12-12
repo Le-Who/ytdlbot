@@ -9,10 +9,21 @@ __all__ = [
     "extract_url_and_section",
     "extract_url_from_update",
     "is_supported_url",
+    "matches_url_host",
     "safe_remove",
 ]
 
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+
+def matches_url_host(url: str, *domains: str) -> bool:
+    if not url.startswith("//") and not URL_RE.match(url):
+        url = f"//{url}"
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith(f".{domain}") for domain in domains)
 
 
 def is_supported_url(text: str) -> bool:

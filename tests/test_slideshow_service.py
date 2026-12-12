@@ -40,6 +40,16 @@ class TestCleanupSlideshow(unittest.TestCase):
         self.assertFalse(os.path.exists(slideshow_dir))
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_ancestor_name_does_not_prove_directory_ownership(self):
+        with tempfile.TemporaryDirectory(prefix="slideshow_") as temp:
+            directory = os.path.join(temp, "regular")
+            os.mkdir(directory)
+            path = os.path.join(directory, "keep.jpg")
+            with open(path, "wb") as f:
+                f.write(b"keep")
+            SlideshowPipeline.cleanup_slideshow(MagicMock(images=[path]))
+            self.assertTrue(os.path.isfile(path))
+
     def test_non_slideshow_dir_not_removed(self):
         """Directory without 'slideshow_' in name is NOT removed."""
         tmpdir = tempfile.mkdtemp()

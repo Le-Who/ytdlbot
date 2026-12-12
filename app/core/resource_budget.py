@@ -82,8 +82,8 @@ class DiskBudget:
     ) -> DiskReservation:
         if size_bytes < 0:
             raise ValueError("reservation size must not be negative")
-        if lease_ttl <= 0:
-            raise ValueError("lease TTL must be positive")
+        if not math.isfinite(lease_ttl) or lease_ttl <= 0:
+            raise ValueError("lease TTL must be finite and positive")
         async with self._lock:
             available = self._available_bytes()
             if size_bytes > available:
@@ -141,7 +141,8 @@ class DiskReservation:
     async def ensure(self, size_bytes: int) -> None:
         if self._released:
             raise RuntimeError("reservation already released")
-        await self.budget._grow(self, size_bytes)
+        if size_bytes > self.size_bytes:
+            await self.budget._grow(self, size_bytes)
 
     def bind(self, path: str | os.PathLike[str]) -> None:
         if self._released:

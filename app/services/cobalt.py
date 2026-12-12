@@ -14,9 +14,9 @@ from typing import Any
 
 from curl_cffi.requests import AsyncSession, Response
 
-from app.core.asyncio_utils import await_owned
 from app.core.config import COBALT_API_KEYS, COBALT_API_URLS, TEMP_DIR, _cobalt_origin
 from app.core.utils import safe_remove
+from app.services._legacy_stream import stream_response as _stream_response
 
 __all__ = ["CobaltPickerItem", "CobaltResult", "CobaltService"]
 
@@ -24,41 +24,10 @@ logger = logging.getLogger("app.services.cobalt")
 
 TIMEOUT = 15
 MAX_RETRIES = 2
-CHUNK_SIZE = 1024 * 1024
-MAX_MEDIA_BYTES = 2_000_000_000
 
 
 class CobaltResponseError(ValueError):
     """A configured Cobalt origin returned a retryable invalid response."""
-
-
-async def _stream_response(response: Response, output_path: str) -> int:
-    """Stream one response with the shared decimal media cap."""
-    written = 0
-    output = open(output_path, "wb")  # noqa: ASYNC230, SIM115
-    try:
-        try:
-            async for chunk in response.aiter_content(chunk_size=CHUNK_SIZE):
-                if not chunk:
-                    continue
-                written += len(chunk)
-                if written > MAX_MEDIA_BYTES:
-                    raise ValueError("media exceeds 2,000,000,000 byte limit")
-                await await_owned(asyncio.to_thread(output.write, chunk))
-        finally:
-            await await_owned(asyncio.to_thread(output.close))
-        declared = response.headers.get("content-length")
-        if isinstance(declared, (str, int)):
-            try:
-                expected = int(declared)
-            except ValueError:
-                expected = -1
-            if expected >= 0 and written != expected:
-                raise ValueError("truncated media response")
-        return written
-    except BaseException:
-        safe_remove(output_path)
-        raise
 
 
 @dataclass
@@ -226,8 +195,7 @@ class CobaltService:
             raise
         except Exception as e:  # noqa: BLE001
             logger.error("[COBALT] File download error: %s", e)
-            if os.path.exists(output_path):
-                os.unlink(output_path)
+            safe_remove(output_path)
             return None
 
     @staticmethod
@@ -238,21 +206,20 @@ class CobaltService:
         Downloads a slideshow's images and audio to a temp directory.
         Returns: (list_of_image_paths, audio_path) or (None, None) on error.
         """
-        if not result.is_slideshow:
+        image_urls = [p.url for p in result.picker if p.type == "photo" and p.url]
+        if result.status != "picker" or not image_urls:
             return None, None
 
         slideshow_id = uuid.uuid4().hex
         base_dir = os.path.join(TEMP_DIR, f"slideshow_{slideshow_id}")
         os.makedirs(base_dir, exist_ok=True)
 
-        image_urls = [p.url for p in result.picker if p.type == "photo" and p.url]
-
-        async def dl_image(idx: int, img_url: str) -> str:
+        async def download_item(url: str, filename: str) -> str:
+            path = os.path.join(base_dir, filename)
             async with AsyncSession() as session:
                 resp = await session.get(
-                    img_url, impersonate="chrome", timeout=30, stream=True
+                    url, impersonate="chrome", timeout=30, stream=True
                 )
-                path = os.path.join(base_dir, f"{idx:03d}.jpg")
                 if resp.status_code != 200:
                     raise RuntimeError(f"media returned HTTP {resp.status_code}")
                 await _stream_response(resp, path)
@@ -263,7 +230,7 @@ class CobaltService:
             try:
                 async with asyncio.TaskGroup() as group:
                     tasks = [
-                        group.create_task(dl_image(i, url))
+                        group.create_task(download_item(url, f"{i:03d}.jpg"))
                         for i, url in enumerate(image_urls)
                     ]
                 image_paths = [task.result() for task in tasks]
@@ -274,21 +241,10 @@ class CobaltService:
             audio_path = None
             if result.audio:
                 try:
-                    async with AsyncSession() as session:
-                        resp = await session.get(
-                            result.audio, impersonate="chrome", timeout=30, stream=True
-                        )
-                        audio_path = os.path.join(base_dir, "audio.mp3")
-                        if resp.status_code != 200:
-                            raise RuntimeError(
-                                f"media returned HTTP {resp.status_code}"
-                            )
-                        await _stream_response(resp, audio_path)
+                    audio_path = await download_item(result.audio, "audio.mp3")
                 except Exception as e:  # noqa: BLE001
                     logger.error("[COBALT] Slideshow audio download error: %s", e)
-                    if audio_path is not None:
-                        safe_remove(audio_path)
-                    audio_path = None
+                    safe_remove(os.path.join(base_dir, "audio.mp3"))
 
             published = True
             return image_paths, audio_path

@@ -198,9 +198,7 @@ class YtDlpService:
 
         try:
             info = await self.extract(url, for_list_formats=True)
-        except AccessDeniedError:
-            raise
-        except VideoNotFoundError:
+        except (AccessDeniedError, LiveStreamError, VideoNotFoundError):
             raise
         except Exception as e:
             logger.exception("YtDlp extraction failed")

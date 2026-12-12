@@ -230,7 +230,9 @@ async def test_legacy_stream_cancellation_joins_owned_write(
             del kwargs
             yield b"media"
 
-    monkeypatch.setattr(module, "open", lambda *args: Output(), raising=False)
+    monkeypatch.setattr(
+        "app.services._legacy_stream.open", lambda *args: Output(), raising=False
+    )
     task = asyncio.create_task(
         module._stream_response(Response(), str(tmp_path / "output"))
     )

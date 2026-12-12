@@ -24,6 +24,7 @@ from app.bot.callback_work import exclusive_media_callback
 from app.bot.keyboards import build_format_keyboard
 from app.bot.menus import load_menu, save_menu
 from app.bot.retry import on_retry
+from app.bot.slideshow import deliver_pipeline_slideshow, download_api_slideshow
 from app.constants import (
     AUDIO_FORMAT_ID,
     GIF_FORMAT_ID,
@@ -31,6 +32,7 @@ from app.constants import (
     SLIDESHOW_VIDEO_FORMAT_ID,
 )
 from app.core import state
+from app.core.asyncio_utils import await_owned
 from app.core.config import (
     BASE_URL,
     ENABLE_TELEGRAM_UPLOAD,
@@ -41,7 +43,7 @@ from app.core.config import (
 from app.core.job_store import (
     DeliveryOutcome,
     begin_current_delivery,
-    current_delivery_outcome,
+    current_delivery_outcomes,
     current_job_can_retry,
     record_current_delivery,
 )
@@ -54,11 +56,10 @@ from app.core.utils import (
     safe_remove,
 )
 from app.services.downloader import MediaSender
+from app.services.media.delivery import await_telegram_send
 from app.services.media.models import DeliveryReceipt, DeliveryTarget
 from app.services.media.pipeline import (
     CallbackDataError,
-    MediaPipelineError,
-    build_media_request,
     decode_callback_payload,
     encode_callback_data,
 )
@@ -103,7 +104,6 @@ async def _recover_telegram_gif_source(
 ) -> str | None:
     """Track a unique source before its download can fail or be cancelled."""
     from app.bot.telegram_gif_source import copy_mounted_gif_source
-    from app.core.asyncio_utils import await_owned
 
     local_source = state.local_sent_media_source(telegram_source)
     if local_source is not None:
@@ -137,28 +137,25 @@ async def _send_gif_document_durable(
     item_key: str,
     **kwargs: Any,
 ) -> tuple[DeliveryOutcome, Any | None]:
-    prior = await current_delivery_outcome(item_key)
+    prior = (await current_delivery_outcomes()).get(item_key)
     if prior in {DeliveryOutcome.SUCCESS, DeliveryOutcome.UNCERTAIN}:
         return prior, None
-    await begin_current_delivery((item_key,))
+    attempt_id = await begin_current_delivery((item_key,))
+    sent = None
     try:
-        sent = await bot.send_document(**kwargs)
+        sent = await await_telegram_send(bot.send_document(**kwargs))
     except BadRequest:
-        await record_current_delivery(item_key, DeliveryOutcome.FAILED)
-        return DeliveryOutcome.FAILED, None
+        outcome = DeliveryOutcome.FAILED
     except NetworkError:
-        await record_current_delivery(item_key, DeliveryOutcome.UNCERTAIN)
-        return DeliveryOutcome.UNCERTAIN, None
+        outcome = DeliveryOutcome.UNCERTAIN
     except Exception:  # noqa: BLE001
-        await record_current_delivery(item_key, DeliveryOutcome.FAILED)
-        return DeliveryOutcome.FAILED, None
+        outcome = DeliveryOutcome.FAILED
+    else:
+        outcome = DeliveryOutcome.SUCCESS
     message_id = getattr(sent, "message_id", None)
-    await record_current_delivery(
-        item_key,
-        DeliveryOutcome.SUCCESS,
-        delivery_id=str(message_id) if isinstance(message_id, int) else None,
-    )
-    return DeliveryOutcome.SUCCESS, sent
+    delivery_id = str(message_id) if isinstance(message_id, int) else None
+    await record_current_delivery(attempt_id, {item_key: (outcome, delivery_id)})
+    return outcome, sent
 
 
 async def _edit_or_reply(
@@ -690,15 +687,7 @@ async def on_slideshow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             return
 
         api_source = payload.api_source
-        if api_source == "tikwm":
-            from app.services.tikwm import TikWMResult
-
-            tikwm_result = TikWMResult(**payload.api_json)
-        elif api_source == "cobalt":
-            from app.services.cobalt import CobaltResult
-
-            cobalt_result = CobaltResult(**payload.api_json)
-        elif api_source != "pipeline":
+        if api_source not in {"tikwm", "cobalt", "pipeline"}:
             await _edit_or_reply(q, "⚠️ Неизвестный API источник.")
             return
 
@@ -736,83 +725,21 @@ async def on_slideshow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _edit_or_reply(q, Texts.SLIDESHOW_DOWNLOADING)
 
         if is_api and api_source == "pipeline":
-            pipeline = state.media_pipeline
-            if pipeline is None:
-                await _edit_or_reply(q, Texts.LINK_EXPIRED)
-                return
-            request = build_media_request(
-                page_url,
-                kind="auto",
-                clip=payload.section,
-                caller_scope="callback",
-                exact=False,
+            error = await deliver_pipeline_slideshow(
+                payload,
+                process_token,
+                DeliveryTarget(str(q.message.chat_id), caller_scope="callback"),
+                is_photo_mode,
+                "📸" if is_photo_mode else "🎬",
             )
-            if payload.api_json.get("media_id") != request.media_id:
-                await _edit_or_reply(q, Texts.LINK_EXPIRED)
-                return
-            try:
-                if is_photo_mode:
-                    with process_owner_scope(process_token):
-                        receipt = await pipeline.deliver(
-                            request,
-                            DeliveryTarget(
-                                str(q.message.chat_id), caller_scope="callback"
-                            ),
-                            caption="📸",
-                        )
-                    pipeline_success = receipt.success
-                    error_text = next(
-                        (item.error for item in receipt.items if item.error),
-                        Texts.SEND_ERROR,
-                    )
-                else:
-                    with process_owner_scope(process_token):
-                        receipt = await pipeline.deliver_slideshow_video(
-                            request,
-                            DeliveryTarget(
-                                str(q.message.chat_id), caller_scope="callback"
-                            ),
-                            caption="🎬",
-                        )
-                    pipeline_success = receipt.success
-                    error_text = next(
-                        (item.error for item in receipt.items if item.error),
-                        Texts.SEND_ERROR,
-                    )
-            except MediaPipelineError as pipeline_error:
-                await _edit_or_reply(q, str(pipeline_error))
-                return
-            if pipeline_success:
-                await q.delete_message()
+            if error:
+                await _edit_or_reply(q, error)
             else:
-                await _edit_or_reply(q, error_text)
+                await q.delete_message()
             return
 
         if is_api:
-            from app.services.gallery_dl.service import SlideshowResult
-
-            image_paths: list[str] | None = []
-            audio_path: str | None = None
-
-            if api_source == "tikwm":
-                from app.services.tikwm import TikWMService
-
-                image_paths, audio_path = await TikWMService.download_slideshow(
-                    tikwm_result
-                )
-            elif api_source == "cobalt":
-                from app.services.cobalt import CobaltService
-
-                image_paths, audio_path = await CobaltService.download_slideshow(
-                    cobalt_result
-                )
-
-            if image_paths:
-                result = SlideshowResult(images=image_paths, audio=audio_path)
-                error = None
-            else:
-                result = None
-                error = "⚠️ Ошибка загрузки слайдшоу из внешнего API."
+            result, error = await download_api_slideshow(payload)
         else:
             with process_owner_scope(process_token):
                 result, error = await MediaSender.download_slideshow(page_url)
@@ -846,10 +773,6 @@ async def on_slideshow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     operation_key=f"callback-slideshow:{page_url}:{mode}:photos",
                 )
 
-                if receipt:
-                    await q.delete_message()
-                else:
-                    await _edit_or_reply(q, Texts.SEND_ERROR)
             else:
                 await _edit_or_reply(q, Texts.SLIDESHOW_CONVERTING)
 
@@ -862,24 +785,24 @@ async def on_slideshow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     await _edit_or_reply(q, Texts.SLIDESHOW_ERROR)
                     return
 
-                await _edit_or_reply(q, Texts.SENDING_TO_TG)
+                try:
+                    await _edit_or_reply(q, Texts.SENDING_TO_TG)
+                    receipt = await MediaSender.send_file(
+                        context.bot,
+                        q.message.chat_id,
+                        video_path,
+                        caption="🎬",
+                        operation_key=f"callback-slideshow:{page_url}:{mode}:video",
+                    )
+                finally:
+                    await await_owned(asyncio.to_thread(safe_remove, video_path))
 
-                receipt = await MediaSender.send_file(
-                    context.bot,
-                    q.message.chat_id,
-                    video_path,
-                    caption="🎬",
-                    operation_key=f"callback-slideshow:{page_url}:{mode}:video",
-                )
-
-                if receipt:
-                    await q.delete_message()
-                else:
-                    await _edit_or_reply(q, Texts.SEND_ERROR)
-
-                await asyncio.to_thread(safe_remove, video_path)
+            if receipt:
+                await q.delete_message()
+            else:
+                await _edit_or_reply(q, Texts.SEND_ERROR)
         finally:
-            await asyncio.to_thread(MediaSender.cleanup_slideshow, result)
+            await await_owned(asyncio.to_thread(MediaSender.cleanup_slideshow, result))
     finally:
         state.download_queue.release()
 

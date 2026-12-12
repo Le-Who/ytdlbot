@@ -5,6 +5,8 @@ import os
 import tempfile
 from typing import ClassVar
 
+from app.core.utils import matches_url_host
+
 logger = logging.getLogger("ytdlp_service.cookies")
 
 
@@ -59,9 +61,8 @@ class PlatformCookiesManager:
 
         Priority: platform-specific → global fallback → None.
         """
-        lower_url = url.lower()
-        for keyword, path in self._platform_cookies.items():
-            if keyword in lower_url:
+        for domain, path in self._platform_cookies.items():
+            if matches_url_host(url, domain):
                 return path
 
         return self._global_cookies_path

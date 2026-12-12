@@ -29,6 +29,7 @@ from app.services.gallery_dl.service import GalleryDlService
 from app.services.media.models import MediaRequest
 from app.services.pinterest import PinterestNativeService
 from app.services.tikwm import TikWMService
+from app.services.ytdlp.parsers import _is_pinterest
 
 logger = logging.getLogger("app.services.orchestrator")
 
@@ -432,7 +433,7 @@ class DownloadOrchestrator:
                 payload.format_id == "pinterest_native"
                 or (
                     payload.format_id == GIF_FORMAT_ID
-                    and "pinterest" in payload.page_url.lower()
+                    and _is_pinterest(payload.page_url)
                 )
             ):
                 file_path, error = await PinterestNativeService.download_video(

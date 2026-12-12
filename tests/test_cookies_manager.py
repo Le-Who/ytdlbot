@@ -52,6 +52,14 @@ class TestPlatformCookiesManager(unittest.TestCase):
         self.assertIsNotNone(tt_path)
 
         self.assertNotEqual(yt_path, tt_path)
+        self.assertEqual(
+            mgr.get_cookies_path("https://youtube.com/watch?v=123&next=tiktok.com"),
+            yt_path,
+        )
+        self.assertEqual(
+            mgr.get_cookies_path("https://tiktok.com@facebook.com/reel/123"), yt_path
+        )
+        self.assertEqual(mgr.get_cookies_path("https://VM.TIKTOK.COM:443/a"), tt_path)
 
     @patch.dict(
         os.environ,

@@ -595,6 +595,33 @@ async def test_caller_cancellation_awaits_provider_cleanup_and_delay_tasks():
     assert clock.sleepers == []
 
 
+async def test_cancel_during_resolve_timeout_joins_existing_provider_cleanup():
+    clock = ManualClock()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    class SlowCleanup(Provider):
+        async def resolve(self, request):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                cleaned.set()
+
+    race = start(clock, [SlowCleanup("slow", clock)])
+    await clock.advance(8)
+    assert cleaning.is_set()
+    race.cancel()
+    await settle()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await result_of(race)
+    assert cleaned.is_set()
+    assert clock.sleepers == []
+
+
 async def test_untyped_error_message_is_not_classified_as_auth_or_transient():
     clock = ManualClock()
     breaker = CircuitBreaker(clock=clock)

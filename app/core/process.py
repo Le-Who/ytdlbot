@@ -775,7 +775,13 @@ class ProcessSupervisor:
 
             async def consume_stderr() -> None:
                 assert handle.proc.stderr is not None
-                while line := await handle.proc.stderr.readline():
+                while True:
+                    try:
+                        line = await handle.proc.stderr.readline()
+                    except ValueError:
+                        continue
+                    if not line:
+                        break
                     handle.stderr_data.append(line)
                     if stderr_callback is not None:
                         try:

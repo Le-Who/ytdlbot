@@ -1,6 +1,7 @@
 import re
 from collections import OrderedDict
 from typing import Any
+from urllib.parse import urlsplit
 
 from app.constants import (
     AUDIO_FORMAT_ID,
@@ -8,6 +9,7 @@ from app.constants import (
     HEIGHT_PATTERN,
     VIDEO_EXTENSIONS,
 )
+from app.core.utils import matches_url_host
 
 from .models import FormatItem, FormatMetadata
 
@@ -35,15 +37,15 @@ _COMMON_HEIGHTS = {
 
 
 def _is_tiktok(url: str) -> bool:
-    return "tiktok.com" in url.lower()
+    return matches_url_host(url, "tiktok.com")
 
 
 def _is_pinterest(url: str) -> bool:
-    return "pinterest.com" in url.lower() or "pin.it" in url.lower()
+    return matches_url_host(url, "pinterest.com", "pin.it")
 
 
 def _is_vk(url: str) -> bool:
-    return "vk.com" in url.lower()
+    return matches_url_host(url, "vk.com")
 
 
 def classify_tiktok_content(url: str) -> str:
@@ -53,9 +55,11 @@ def classify_tiktok_content(url: str) -> str:
         'slideshow' — /photo/ URLs (yt-dlp can't handle these)
         'video'     — everything else
     """
-    if "/photo/" in url.lower():
-        return "slideshow"
-    return "video"
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return "video"
+    return "slideshow" if "/photo/" in path.lower() else "video"
 
 
 def _format_duration(seconds: float | None) -> str:

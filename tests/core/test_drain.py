@@ -37,6 +37,38 @@ async def wait_until(predicate, *, timeout: float = 1.0) -> None:
             await asyncio.sleep(0.005)
 
 
+@pytest.mark.parametrize("evidence", [False, True])
+async def test_local_commit_wakes_idle_worker_before_poll(tmp_path, evidence):
+    idle = asyncio.Event()
+    processed = asyncio.Event()
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    correlation = "acceptance:wakeup"
+    update_id = evidence_update_id(correlation) if evidence else 1234
+
+    class ObservedWorker(DurableUpdateWorker):
+        async def _wait_for_poll(self):
+            idle.set()
+            await super()._wait_for_poll()
+
+    async def process(payload):
+        assert payload == update_payload(update_id)
+        processed.set()
+
+    worker = ObservedWorker(store, DrainController(store), process, poll_interval=30)
+    await worker.start()
+    try:
+        await asyncio.wait_for(idle.wait(), 2)
+        if evidence:
+            assert await store.accept_evidence_update(
+                update_payload(update_id), correlation
+            )
+        else:
+            assert (await store.accept_update(update_payload(update_id))).inserted
+        await asyncio.wait_for(processed.wait(), 2)
+    finally:
+        await worker.stop()
+
+
 @pytest.mark.asyncio
 async def test_worker_claims_one_persisted_update_and_marks_it_completed(tmp_path):
     store = JobStore(tmp_path / "jobs.sqlite3")
@@ -164,8 +196,10 @@ async def test_scoped_cancel_racing_natural_completion_is_unconfirmed(tmp_path):
     update_id = evidence_update_id(correlation)
 
     async def process(payload: dict[str, object]) -> None:
-        await begin_current_delivery(("sent",))
-        await record_current_delivery("sent", DeliveryOutcome.SUCCESS, delivery_id="42")
+        attempt = await begin_current_delivery(("sent",))
+        await record_current_delivery(
+            attempt, {"sent": (DeliveryOutcome.SUCCESS, "42")}
+        )
 
     assert await store.accept_evidence_update(update_payload(update_id), correlation)
     worker = DurableUpdateWorker(store, controller, process, poll_interval=0.005)
@@ -378,11 +412,9 @@ async def test_failed_delivery_retries_once_on_next_worker_start_only(tmp_path):
     async def process(payload: dict[str, object]) -> None:
         nonlocal attempts
         attempts += 1
-        await begin_current_delivery(("logical-item",))
-        await record_current_delivery(
-            "logical-item",
-            DeliveryOutcome.FAILED if attempts == 1 else DeliveryOutcome.SUCCESS,
-        )
+        attempt = await begin_current_delivery(("logical-item",))
+        outcome = DeliveryOutcome.FAILED if attempts == 1 else DeliveryOutcome.SUCCESS
+        await record_current_delivery(attempt, {"logical-item": (outcome, None)})
 
     first = DurableUpdateWorker(
         store,

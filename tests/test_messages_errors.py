@@ -82,6 +82,24 @@ class TestOnMessageErrorPaths(unittest.IsolatedAsyncioTestCase):
 
         self.status_msg.edit_text.assert_awaited_with(Texts.VIDEO_NOT_FOUND)
 
+    async def test_other_platforms_in_query_do_not_intercept_youtube(self):
+        from app.bot import messages
+
+        url = "https://youtube.com/watch?v=abc&via=x.com,tiktok.com"
+        self.update.message.text = url
+        state.ytdlp.list_formats = AsyncMock(side_effect=VideoNotFoundError("404"))
+        with (
+            patch.object(state, "media_pipeline", None),
+            patch.object(messages, "_handle_twitter", return_value=True) as twitter,
+            patch.object(messages.TikWMService, "process") as tikwm,
+            patch.object(messages, "ENABLE_COBALT_TIKTOK", False),
+        ):
+            await messages.on_message(self.update, self.context)
+
+        twitter.assert_not_awaited()
+        tikwm.assert_not_awaited()
+        state.ytdlp.list_formats.assert_awaited_once_with(url)
+
     async def test_live_stream_error(self):
         """LiveStreamError shows live not supported text."""
         from app.bot.messages import on_message

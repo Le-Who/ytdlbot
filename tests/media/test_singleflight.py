@@ -322,29 +322,29 @@ async def test_repeated_cancellation_cannot_interrupt_unsubscribe_cleanup():
     """Catches repeated cancel leaving a subscriber, flight, and factory behind."""
     group: SingleFlightGroup[str, str] = SingleFlightGroup()
     started = asyncio.Event()
+    cleanup_started = asyncio.Event()
     release = asyncio.Event()
     factory_stopped = asyncio.Event()
 
     async def work() -> str:
         started.set()
         try:
-            await release.wait()
+            await asyncio.Event().wait()
         finally:
+            cleanup_started.set()
+            await release.wait()
             factory_stopped.set()
         return "unreachable"
 
     subscriber = asyncio.create_task(group.do("same", work))
     await started.wait()
-    await group._lock.acquire()  # type: ignore[attr-defined]
     try:
+        subscriber.cancel()
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
         subscriber.cancel()
         await asyncio.sleep(0)
         subscriber.cancel()
-        subscriber.cancel()
-    finally:
-        group._lock.release()  # type: ignore[attr-defined]
-
-    try:
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(asyncio.shield(subscriber), timeout=1)
         await asyncio.wait_for(factory_stopped.wait(), timeout=1)
@@ -366,6 +366,44 @@ async def test_direct_same_key_factory_reentry_still_fails_fast():
     with pytest.raises(SingleFlightReentryError, match="reentrant singleflight"):
         await group.do("same", reenter)
     assert group.inflight_count == group.subscriber_count == 0
+
+
+async def test_release_cannot_reenter_its_own_key():
+    group: SingleFlightGroup[str, str] = SingleFlightGroup()
+
+    async def work():
+        return "ready"
+
+    async def release(item):
+        await asyncio.wait_for(group.do("same", work), timeout=1)
+
+    with pytest.raises(SingleFlightReentryError):
+        async with group.subscribe("same", work, release=release) as result:
+            assert await result == "ready"
+    assert await group.do("same", work) == "ready"
+
+
+async def test_cancel_at_factory_return_releases_unclaimed_result():
+    group: SingleFlightGroup[str, str] = SingleFlightGroup()
+    released = []
+
+    async def work():
+        subscriber.cancel()
+        return "ready"
+
+    async def release(item):
+        released.append(item)
+
+    async def consume():
+        async with group.subscribe("same", work, release=release) as result:
+            await result
+            pytest.fail("cancelled subscriber received the result")
+
+    subscriber = asyncio.create_task(consume())
+    with pytest.raises(asyncio.CancelledError):
+        await subscriber
+    assert released == ["ready"]
+    assert group.inflight_count == 0
 
 
 @pytest.mark.asyncio

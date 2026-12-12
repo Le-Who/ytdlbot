@@ -271,6 +271,14 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
         media_type = "video/mp4"
 
     max_bytes = max_media_file_bytes(limit_mb=MAX_DL_MB)
+    bytes_sent = 0
+
+    def count_bytes(chunk: bytes) -> None:
+        nonlocal bytes_sent
+        bytes_sent += len(chunk)
+        if bytes_sent > max_bytes:
+            logger.warning("Stream exceeded size limit", extra={"limit_mb": MAX_DL_MB})
+            raise RuntimeError("Stream exceeded size limit")
 
     if state.media_pipeline is not None:
         from app.services.media.pipeline import (
@@ -285,10 +293,10 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
         except MediaPipelineError as error:
             raise HTTPException(502, str(error)) from error
         if len(materialized.paths) != 1:
-            await lease.__aexit__(None, None, None)
+            await await_owned(lease.__aexit__(None, None, None))
             raise HTTPException(409, "HTTP download requires one media item")
         if materialized.size_bytes > max_bytes:
-            await _exit_materialized(lease)
+            await await_owned(lease.__aexit__(None, None, None))
             raise HTTPException(413, "Media exceeds HTTP download size limit")
         released = False
 
@@ -296,7 +304,7 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
             nonlocal released
             if not released:
                 released = True
-                await _exit_materialized(lease)
+                await await_owned(lease.__aexit__(None, None, None))
 
         media_path = materialized.paths[0]
         suffix = media_path.suffix.lower()
@@ -310,7 +318,6 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
         file_ext = suffix.removeprefix(".") or "bin"
 
         async def stream_materialized():
-            bytes_sent = 0
             renewal = asyncio.create_task(_renew_materialized_lease(materialized))
             active_error: BaseException | None = None
             try:
@@ -323,13 +330,7 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
                         _raise_lease_renewal_failure(renewal)
                         if not chunk:
                             break
-                        bytes_sent += len(chunk)
-                        if bytes_sent > max_bytes:
-                            logger.warning(
-                                "Stream exceeded size limit",
-                                extra={"limit_mb": MAX_DL_MB},
-                            )
-                            return
+                        count_bytes(chunk)
                         yield chunk
             except BaseException as error:
                 active_error = error
@@ -357,14 +358,10 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
         )
 
     async def stream_video_subprocess():
-        bytes_sent = 0
+        cmd = state.ytdlp.build_command(
+            payload.page_url, payload.format_id, payload.height, output="-"
+        )
         if is_gif:
-            cmd = state.ytdlp.build_command(
-                payload.page_url,
-                payload.format_id,
-                payload.height,
-                output="-",
-            )
             ffmpeg_cmd = [
                 "ffmpeg",
                 "-y",
@@ -413,19 +410,11 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
                         chunk = await ff_handle.proc.stdout.read(CHUNK_SIZE)  # type: ignore[union-attr]
                         if not chunk:
                             break
-                        bytes_sent += len(chunk)
-                        if bytes_sent > max_bytes:
-                            logger.warning(
-                                "Stream exceeded size limit",
-                                extra={"limit_mb": MAX_DL_MB},
-                            )
-                            return
+                        count_bytes(chunk)
                         yield chunk
                 finally:
                     pipe_task.cancel()
-                    await _await_download_cleanup(
-                        asyncio.gather(pipe_task, return_exceptions=True)
-                    )
+                    await await_owned(asyncio.gather(pipe_task, return_exceptions=True))
                 if await ff_handle.proc.wait() != 0:
                     raise RuntimeError("Media conversion subprocess failed")
                 source_code = dl_handle.proc.returncode
@@ -434,24 +423,13 @@ async def download(token: str, request: Request):  # type: ignore[no-untyped-def
                 if source_code not in (None, 0):
                     raise RuntimeError("Media download subprocess failed")
         else:
-            cmd = state.ytdlp.build_command(
-                payload.page_url,
-                payload.format_id,
-                payload.height,
-                output="-",
-            )
             async with run_subprocess(cmd, timeout=DL_TIMEOUT_HTTP) as handle:
                 proc = handle.proc
                 while True:
                     chunk = await proc.stdout.read(CHUNK_SIZE)  # type: ignore[union-attr]
                     if not chunk:
                         break
-                    bytes_sent += len(chunk)
-                    if bytes_sent > max_bytes:
-                        logger.warning(
-                            "Stream exceeded size limit", extra={"limit_mb": MAX_DL_MB}
-                        )
-                        return
+                    count_bytes(chunk)
                     yield chunk
                 if await proc.wait() != 0:
                     raise RuntimeError("Media download subprocess failed")
@@ -491,28 +469,7 @@ class _DownloadStreamingResponse(StreamingResponse):
                     if self._download_cleanup is not None:
                         await self._download_cleanup()
 
-            await _await_download_cleanup(close())
-
-
-async def _exit_materialized(lease) -> None:  # type: ignore[no-untyped-def]
-    """Await lease cleanup even when the streaming response is cancelled."""
-    await _await_download_cleanup(lease.__aexit__(None, None, None))
-
-
-async def _await_download_cleanup(work: Awaitable[Any]) -> None:
-    """Join owned cleanup through repeated cancellation before propagating it."""
-    cleanup = asyncio.ensure_future(work)
-    cancellation: asyncio.CancelledError | None = None
-    while not cleanup.done():
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError as error:
-            cancellation = error
-    if cancellation is not None:
-        if not cleanup.cancelled():
-            cleanup.exception()
-        raise cancellation
-    await cleanup
+            await await_owned(close())
 
 
 async def _renew_materialized_lease(materialized) -> None:  # type: ignore[no-untyped-def]

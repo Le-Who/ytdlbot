@@ -15,12 +15,13 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.constants import AUDIO_FORMAT_ID, GIF_FORMAT_ID
+from app.core.asyncio_utils import await_owned
 from app.core.metrics import metrics
 from app.core.models import DownloadContext
 from app.core.process import run_subprocess
@@ -153,12 +154,6 @@ class CallbackDataError(ValueError):
     """A callback payload is malformed, unsupported, or for another action."""
 
 
-@dataclass(slots=True)
-class _ReadyMaterialization:
-    item: MaterializedItem
-    users: int
-
-
 class MediaPipeline:
     """Resolve, materialize, validate, and deliver a canonical media request."""
 
@@ -198,9 +193,6 @@ class MediaPipeline:
         self._materialize_flights: SingleFlightGroup[str, MaterializedItem] = (
             SingleFlightGroup()
         )
-        self._materialized_lock = asyncio.Lock()
-        self._materialized_ready: dict[str, _ReadyMaterialization] = {}
-        self._materialized_pending_users: dict[str, int] = {}
 
     async def resolve(self, request: MediaRequest) -> ResolvedMedia:
         work_request = _public_work_request(request)
@@ -237,7 +229,7 @@ class MediaPipeline:
 
         return await self._record_delivery(
             request,
-            self._deliver_request(request, target, **delivery_options),
+            self._deliver_request(request, target, None, delivery_options),
         )
 
     async def _record_delivery(
@@ -265,53 +257,6 @@ class MediaPipeline:
                 platform=request.platform,
             )
 
-    async def _deliver_request(
-        self,
-        request: MediaRequest,
-        target: DeliveryTarget,
-        **delivery_options: Any,
-    ) -> DeliveryReceipt:
-        """Deliver from file-id cache first, then do one shared media pipeline."""
-        _validate_delivery_scope(request, target)
-        cached_receipt = await self._deliver_cached(request, target, delivery_options)
-        if cached_receipt is not None:
-            if cached_receipt.success:
-                return cached_receipt
-            if not cached_receipt.retryable_items:
-                return cached_receipt
-
-        async with self.open_materialized(request) as materialized:
-
-            async def send() -> DeliveryReceipt:
-                if cached_receipt is not None:
-                    retry = await self._retry_delivery(
-                        cached_receipt,
-                        materialized,
-                        target,
-                        request=request,
-                        **delivery_options,
-                    )
-                    return _merge_receipts(cached_receipt, retry)
-
-                receipt = await self._deliver_media(
-                    materialized,
-                    target,
-                    request=request,
-                    **delivery_options,
-                )
-                if receipt.retryable_items:
-                    retried = await self._retry_delivery(
-                        receipt,
-                        materialized,
-                        target,
-                        request=request,
-                        **delivery_options,
-                    )
-                    return _merge_receipts(receipt, retried)
-                return receipt
-
-            return await self._with_lease_renewal(materialized, send())
-
     async def deliver_candidate(
         self,
         request: MediaRequest,
@@ -321,80 +266,61 @@ class MediaPipeline:
     ) -> DeliveryReceipt:
         return await self._record_delivery(
             request,
-            self._deliver_candidate_request(
-                request,
-                target,
-                candidate,
-                **delivery_options,
-            ),
+            self._deliver_request(request, target, candidate, delivery_options),
         )
 
-    async def _deliver_candidate_request(
+    async def _deliver_request(
         self,
         request: MediaRequest,
         target: DeliveryTarget,
-        candidate: MediaCandidate,
-        **delivery_options: Any,
+        candidate: MediaCandidate | None,
+        options: Mapping[str, Any],
     ) -> DeliveryReceipt:
-        """Run an already-authorized direct item through validation and delivery.
-
-        Instagram story/highlight selection already performed the authenticated
-        metadata lookup.  This boundary keeps its CDN material isolated by
-        ``auth_scope`` while still sharing transport, cache, receipts, and leases.
-        """
         _validate_delivery_scope(request, target)
-        validation = validate_candidate(request, candidate)
-        if not validation.usable:
-            reasons = ",".join(reason.value for reason in validation.reasons)
-            raise MediaResolutionError(
-                f"authorized-instagram: candidate rejected ({reasons})"
-            )
-        candidate = _project_album_selection(request, candidate)
-        cached_receipt = await self._deliver_cached(request, target, delivery_options)
-        if cached_receipt is not None:
-            if cached_receipt.success:
-                return cached_receipt
-            if not cached_receipt.retryable_items:
-                return cached_receipt
-        resolved = ResolvedMedia(
-            request=request,
-            items=candidate.items or (_candidate_item(request, candidate),),
-            candidates=(candidate,),
-            provider=candidate.provider,
-            attempted_providers=(candidate.provider,) if candidate.provider else (),
-        )
-        async with self.open_materialized(request, resolved=resolved) as materialized:
-
-            async def send() -> DeliveryReceipt:
-                if cached_receipt is not None:
-                    retry = await self._retry_delivery(
-                        cached_receipt,
-                        materialized,
-                        target,
-                        request=request,
-                        **delivery_options,
-                    )
-                    return _merge_receipts(cached_receipt, retry)
-                receipt = await self._deliver_media(
-                    materialized,
-                    target,
-                    request=request,
-                    **delivery_options,
+        resolved = None
+        if candidate is not None:
+            validation = validate_candidate(request, candidate)
+            if not validation.usable:
+                reasons = ",".join(reason.value for reason in validation.reasons)
+                raise MediaResolutionError(
+                    f"authorized-instagram: candidate rejected ({reasons})"
                 )
-                if receipt.retryable_items:
-                    receipt = _merge_receipts(
-                        receipt,
-                        await self._retry_delivery(
-                            receipt,
-                            materialized,
-                            target,
-                            request=request,
-                            **delivery_options,
-                        ),
-                    )
-                return receipt
+            candidate = _project_album_selection(request, candidate)
+            resolved = ResolvedMedia(
+                request=request,
+                items=candidate.items or (_candidate_item(request, candidate),),
+                candidates=(candidate,),
+                provider=candidate.provider,
+                attempted_providers=(candidate.provider,) if candidate.provider else (),
+            )
 
-            return await self._with_lease_renewal(materialized, send())
+        cached = await self._deliver_cached(request, target, options)
+        if cached is not None and (cached.success or not cached.retryable_items):
+            return cached
+        async with self.open_materialized(request, resolved=resolved) as media:
+            return await self._with_lease_renewals(
+                (media,),
+                self._send_materialized(media, request, target, cached, options),
+            )
+
+    async def _send_materialized(
+        self,
+        media: MaterializedItem,
+        request: MediaRequest,
+        target: DeliveryTarget,
+        receipt: DeliveryReceipt | None,
+        options: Mapping[str, Any],
+    ) -> DeliveryReceipt:
+        if receipt is None:
+            receipt = await self._deliver_media(
+                media, target, request=request, **options
+            )
+        if not receipt.retryable_items:
+            return receipt
+        retry = await self._retry_delivery(
+            receipt, media, target, request=request, **options
+        )
+        return _merge_receipts(receipt, retry)
 
     async def deliver_slideshow_video(
         self,
@@ -527,38 +453,11 @@ class MediaPipeline:
                     materialized.append(derived)
                     await self.artifact_validator(video_request, derived)
                     await self._store_metadata(
-                        ResolvedMedia(
-                            request=video_request,
-                            items=(video_item,),
-                            candidates=(video_candidate,),
-                            provider=resolved.provider,
-                        )
+                        video_request, video_candidate, resolved.provider
                     )
-                    if cached_receipt is not None:
-                        retry = await self._retry_delivery(
-                            cached_receipt,
-                            derived,
-                            target,
-                            request=video_request,
-                            **delivery_options,
-                        )
-                        return _merge_receipts(cached_receipt, retry)
-                    receipt = await self._deliver_media(
-                        derived,
-                        target,
-                        request=video_request,
-                        **delivery_options,
+                    return await self._send_materialized(
+                        derived, video_request, target, cached_receipt, delivery_options
                     )
-                    if receipt.retryable_items:
-                        retried = await self._retry_delivery(
-                            receipt,
-                            derived,
-                            target,
-                            request=video_request,
-                            **delivery_options,
-                        )
-                        return _merge_receipts(receipt, retried)
-                    return receipt
                 finally:
                     video_path.unlink(missing_ok=True)
 
@@ -568,14 +467,7 @@ class MediaPipeline:
                 )
             finally:
                 if derived is not None:
-                    await _await_preserving_cancellation(derived.release(delete=True))
-
-    async def _with_lease_renewal(
-        self,
-        materialized: MaterializedItem,
-        operation: Awaitable[DeliveryReceipt],
-    ) -> DeliveryReceipt:
-        return await self._with_lease_renewals((materialized,), operation)
+                    await await_owned(derived.release(delete=True))
 
     async def _with_lease_renewals(
         self,
@@ -604,7 +496,7 @@ class MediaPipeline:
         finally:
             renewal_task.cancel()
             delivery_task.cancel()
-            await _await_preserving_cancellation(
+            await await_owned(
                 asyncio.gather(renewal_task, delivery_task, return_exceptions=True)
             )
 
@@ -618,183 +510,148 @@ class MediaPipeline:
         """Share completed bytes while retaining the lease for every subscriber."""
         work_request = _public_work_request(request)
         key = f"materialize:{work_request.cache_key}"
-        item, registered = await self._register_materialization_user(key)
-        try:
-            if item is None:
 
-                async def materialize_once() -> MaterializedItem:
-                    if (
-                        self.youtube_routes
-                        and work_request.platform == "youtube"
-                        and work_request.auth_scope == "public"
-                        and resolved is None
-                    ):
-                        (
-                            raced_selected,
-                            raced_item,
-                        ) = await self._race_youtube_materialization(work_request)
-                        return await self._complete_materialization(
-                            key, raced_selected, raced_item
-                        )
-                    selected = resolved or await self.resolve(request)
-                    attempted = {
-                        candidate.provider
-                        for candidate in selected.candidates
-                        if candidate.provider is not None
-                    }
-                    attempted.update(selected.attempted_providers)
-                    failures: list[tuple[str, BaseException]] = []
-                    retried_tiktok_cheap = False
-                    cheap_prefetch: asyncio.Task[ResolvedMedia | None] | None = None
-                    completed: MaterializedItem | None = None
-                    completed_valid = False
-                    try:
-                        while True:
-                            if (
-                                not retried_tiktok_cheap
-                                and work_request.platform == "tiktok"
-                                and selected.provider == "ytdlp"
-                            ):
-                                retried_tiktok_cheap = True
-                                cheap_prefetch = asyncio.create_task(
-                                    self._resolve_reserve(
-                                        work_request,
-                                        attempted,
-                                        retry_cheap_only=True,
-                                    )
-                                )
-                            candidates = _materialization_candidates(
-                                selected.candidates
-                            )
-                            completed = None
-                            completed_valid = False
-                            try:
-                                completed = await self.transport.materialize(
-                                    work_request,
-                                    candidates,
-                                    refreshers=self.refreshers,
-                                )
-                                await self.artifact_validator(work_request, completed)
-                                completed_valid = True
-                            except asyncio.CancelledError:
-                                if completed is not None:
-                                    await _await_preserving_cancellation(
-                                        completed.release(delete=True)
-                                    )
-                                raise
-                            except BaseException as error:
-                                if completed is not None:
-                                    await _await_preserving_cancellation(
-                                        completed.release(delete=True)
-                                    )
-                                failures.append(
-                                    (selected.provider or "materialization", error)
-                                )
-                                if (
-                                    isinstance(error, ArtifactValidationError)
-                                    and completed is not None
-                                    and work_request.output_variant
-                                    == YOUTUBE_SHORT_DEFAULT_VARIANT
-                                ):
-                                    remaining = tuple(
-                                        candidate
-                                        for candidate in selected.candidates
-                                        if (
-                                            candidate.provider,
-                                            candidate.candidate_id,
-                                        )
-                                        != (
-                                            completed.candidate.provider,
-                                            completed.candidate.candidate_id,
-                                        )
-                                    )
-                                    if remaining:
-                                        next_candidate = remaining[0]
-                                        selected = replace(
-                                            selected,
-                                            candidates=remaining,
-                                            provider=next_candidate.provider,
-                                            items=next_candidate.items
-                                            or (
-                                                _candidate_item(
-                                                    work_request, next_candidate
-                                                ),
-                                            ),
-                                        )
-                                        continue
-                                reserve = None
-                                if cheap_prefetch is not None and isinstance(
-                                    error, MaterializationError
-                                ):
-                                    reserve = await cheap_prefetch
-                                    cheap_prefetch = None
-                                    attempted.update(
-                                        route.provider.name
-                                        for route in self._routes_for(work_request)
-                                        if not route.provider.is_heavy
-                                    )
-                                if reserve is None:
-                                    reserve = await self._resolve_reserve(
-                                        work_request, attempted
-                                    )
-                                if reserve is None:
-                                    details = "; ".join(
-                                        f"{provider}: {error}"
-                                        for provider, error in failures
-                                    )
-                                    raise MediaPipelineError(details) from error
-                                selected = reserve
-                                attempted.update(reserve.attempted_providers)
-                                continue
-                            break
-                    finally:
-                        if cheap_prefetch is not None:
-                            cheap_prefetch.cancel()
-                            try:
-                                await _await_preserving_cancellation(
-                                    asyncio.gather(
-                                        cheap_prefetch, return_exceptions=True
-                                    )
-                                )
-                            except BaseException:
-                                if completed_valid and completed is not None:
-                                    await _await_preserving_cancellation(
-                                        completed.release(delete=True)
-                                    )
-                                raise
-                    return await self._complete_materialization(
-                        key, selected, completed
-                    )
+        async def materialize_once() -> MaterializedItem:
+            if (
+                self.youtube_routes
+                and work_request.platform == "youtube"
+                and work_request.auth_scope == "public"
+                and resolved is None
+            ):
+                selected, completed = await self._race_youtube_materialization(
+                    work_request
+                )
+            else:
+                selected, completed = await self._materialize_with_fallback(
+                    work_request, resolved or await self.resolve(request)
+                )
+            try:
+                await self._store_metadata(
+                    selected.request, completed.candidate, selected.provider
+                )
+            except BaseException:
+                await await_owned(completed.release(delete=True))
+                raise
+            return completed
 
+        async with self._materialize_flights.subscribe(
+            key, materialize_once, release=lambda item: item.release(delete=True)
+        ) as result:
+            if result.done():
+                item = result.result()
+            else:
                 with metrics.pipeline_duration.time(
                     phase="materialize", platform=work_request.platform
                 ):
-                    item = await self._materialize_flights.do(key, materialize_once)
+                    item = await result
             item.renew_lease()
             yield item
-        finally:
-            await _await_preserving_cancellation(
-                self._release_materialization_user(key, item, registered=registered)
-            )
 
-    async def _complete_materialization(
-        self, key: str, selected: ResolvedMedia, completed: MaterializedItem
+    async def _materialize_with_fallback(
+        self, work_request: MediaRequest, selected: ResolvedMedia
+    ) -> tuple[ResolvedMedia, MaterializedItem]:
+        attempted = {
+            candidate.provider
+            for candidate in selected.candidates
+            if candidate.provider is not None
+        }
+        attempted.update(selected.attempted_providers)
+        failures: list[tuple[str, BaseException]] = []
+        retried_tiktok_cheap = False
+        cheap_prefetch: asyncio.Task[ResolvedMedia | None] | None = None
+        completed: MaterializedItem | None = None
+        try:
+            while True:
+                if (
+                    not retried_tiktok_cheap
+                    and work_request.platform == "tiktok"
+                    and selected.provider == "ytdlp"
+                ):
+                    retried_tiktok_cheap = True
+                    cheap_prefetch = asyncio.create_task(
+                        self._resolve_reserve(
+                            work_request,
+                            attempted,
+                            retry_cheap_only=True,
+                        )
+                    )
+                try:
+                    completed = await self._materialize_validated(
+                        work_request, selected
+                    )
+                    break
+                except Exception as error:
+                    failures.append((selected.provider or "materialization", error))
+                    reserve = None
+                    if cheap_prefetch is not None and isinstance(
+                        error, MaterializationError
+                    ):
+                        reserve = await cheap_prefetch
+                        cheap_prefetch = None
+                        attempted.update(
+                            route.provider.name
+                            for route in self._routes_for(work_request)
+                            if not route.provider.is_heavy
+                        )
+                    if reserve is None:
+                        reserve = await self._resolve_reserve(work_request, attempted)
+                    if reserve is None:
+                        details = "; ".join(
+                            f"{provider}: {error}" for provider, error in failures
+                        )
+                        raise MediaPipelineError(details) from error
+                    selected = reserve
+                    attempted.update(reserve.attempted_providers)
+        finally:
+            if cheap_prefetch is not None:
+                cheap_prefetch.cancel()
+                try:
+                    await await_owned(
+                        asyncio.gather(cheap_prefetch, return_exceptions=True)
+                    )
+                except BaseException:
+                    if completed is not None:
+                        await await_owned(completed.release(delete=True))
+                    raise
+        return selected, completed
+
+    async def _materialize_validated(
+        self,
+        request: MediaRequest,
+        selected: ResolvedMedia,
+        route: ProviderRoute | None = None,
     ) -> MaterializedItem:
-        try:
-            await self._store_metadata(selected)
-        except BaseException:
-            await _await_preserving_cancellation(completed.release(delete=True))
-            raise
-        try:
-            await _await_preserving_cancellation(
-                self._publish_materialization(key, completed)
+        candidates = _materialization_candidates(selected.candidates)
+        refreshers = (
+            self.refreshers if route is None else {route.provider.name: route.provider}
+        )
+        while True:
+            completed = await self.transport.materialize(
+                request,
+                candidates,
+                refreshers=refreshers,
+                record_measurement=route is None,
             )
-        except asyncio.CancelledError:
-            raise
-        except BaseException:
-            await _await_preserving_cancellation(completed.release(delete=True))
-            raise
-        return completed
+            try:
+                await self.artifact_validator(request, completed)
+                return completed
+            except BaseException as error:
+                await await_owned(completed.release(delete=True))
+                if (
+                    not isinstance(error, ArtifactValidationError)
+                    or request.output_variant != YOUTUBE_SHORT_DEFAULT_VARIANT
+                ):
+                    raise
+                failed = completed.candidate
+                remaining = tuple(
+                    candidate
+                    for candidate in candidates
+                    if (candidate.provider, candidate.candidate_id)
+                    != (failed.provider, failed.candidate_id)
+                )
+                if not remaining or len(remaining) == len(candidates):
+                    raise
+                candidates = remaining
 
     async def _race_youtube_materialization(
         self, request: MediaRequest
@@ -806,32 +663,8 @@ class MediaPipeline:
                 phase="resolve", platform=request.platform
             ):
                 selected = await self._resolve_once(request, routes=(route,))
-            candidates = _materialization_candidates(selected.candidates)
-            while candidates:
-                completed = await self.transport.materialize(
-                    request,
-                    candidates,
-                    refreshers={route.provider.name: route.provider},
-                    record_measurement=False,
-                )
-                try:
-                    await self.artifact_validator(request, completed)
-                except BaseException as error:
-                    await _await_preserving_cancellation(completed.release(delete=True))
-                    if (
-                        isinstance(error, ArtifactValidationError)
-                        and request.output_variant == YOUTUBE_SHORT_DEFAULT_VARIANT
-                    ):
-                        candidates = tuple(
-                            candidate
-                            for candidate in candidates
-                            if candidate.candidate_id
-                            != completed.candidate.candidate_id
-                        )
-                        continue
-                    raise
-                return selected, completed
-            raise ArtifactValidationError("no valid artifact on this YouTube route")
+            completed = await self._materialize_validated(request, selected, route)
+            return selected, completed
 
         def operation(
             route: ProviderRoute,
@@ -853,13 +686,8 @@ class MediaPipeline:
         store_metadata = routes is None
         routes = self._routes_for(request) if routes is None else tuple(routes)
         config = self.race_config
-        if request.platform == "youtube":
-            config = RaceConfig(
-                resolve_timeout=config.resolve_timeout,
-                total_timeout=config.total_timeout,
-                connect_timeout=config.connect_timeout,
-                heavy_delay=0,
-            )
+        if request.platform == "youtube" or not store_metadata:
+            config = replace(config, heavy_delay=0)
         result = await race_candidates(
             request, routes, validate_candidate, config=config
         )
@@ -881,7 +709,7 @@ class MediaPipeline:
             attempted_providers=result.attempted_providers,
         )
         if store_metadata:
-            await self._store_metadata(resolved)
+            await self._store_metadata(request, winner, resolved.provider)
         return resolved
 
     async def _resolve_reserve(
@@ -902,30 +730,10 @@ class MediaPipeline:
         )
         if not routes:
             return None
-        config = RaceConfig(
-            resolve_timeout=self.race_config.resolve_timeout,
-            total_timeout=self.race_config.total_timeout,
-            connect_timeout=self.race_config.connect_timeout,
-            heavy_delay=0,
-        )
-        result = await race_candidates(
-            request, routes, validate_candidate, config=config
-        )
-        if result.winner is None:
+        try:
+            return await self._resolve_once(request, routes=routes)
+        except MediaResolutionError:
             return None
-        winner = _project_album_selection(request, result.winner.candidate)
-        alternatives = tuple(
-            _project_album_selection(request, candidate)
-            for candidate in result.winner.alternatives
-        )
-        items = winner.items or (_candidate_item(request, winner),)
-        return ResolvedMedia(
-            request=request,
-            items=items,
-            candidates=(winner, *alternatives),
-            provider=result.winner.provider,
-            attempted_providers=result.attempted_providers,
-        )
 
     def _routes_for(self, request: MediaRequest) -> tuple[ProviderRoute, ...]:
         routes = self.registry.routes_for(request)
@@ -972,17 +780,17 @@ class MediaPipeline:
                 item_count = 1
             else:
                 return None
-            indexes = tuple(range(item_count))
             assets: list[DeliveryAsset] = []
-            for index in indexes:
+            for index in range(item_count):
                 cached = await cache.get_delivery(
                     request, bot_id=bot_id, item_index=index
                 )
                 if cached is None:
                     return None
-                try:
-                    kind = MediaKind(str(cached.telegram_type))
-                except ValueError:
+                kind = MediaKind(cached.telegram_type)
+                if kind in {MediaKind.AUTO, MediaKind.ALBUM}:
+                    return None
+                if request.kind not in {MediaKind.AUTO, MediaKind.ALBUM, kind}:
                     return None
                 assets.append(
                     DeliveryAsset(
@@ -1033,74 +841,31 @@ class MediaPipeline:
                 receipt, media, target, request=request, **options
             )
 
-    async def _store_metadata(self, resolved: ResolvedMedia) -> None:
+    async def _store_metadata(
+        self, request: MediaRequest, candidate: MediaCandidate, provider: str | None
+    ) -> None:
         if self.media_cache is None:
             return
         from app.core.media_cache import StableMediaMetadata
 
-        candidate = resolved.candidates[0]
-        first = resolved.items[0]
+        items = candidate.items or (_candidate_item(request, candidate),)
+        first = items[0]
         metadata = StableMediaMetadata(
-            platform=resolved.request.platform,
-            media_id=resolved.request.media_id,
+            platform=request.platform,
+            media_id=request.media_id,
             kind=candidate.kind or first.kind,
             title=first.title,
             duration_seconds=candidate.duration_seconds,
             width=candidate.width,
             height=candidate.height,
-            item_count=len(resolved.items),
-            album_order=tuple(range(len(resolved.items))),
-            provider=resolved.provider,
+            item_count=len(items),
+            album_order=tuple(range(len(items))),
+            provider=candidate.provider or provider,
         )
         try:
-            await self.media_cache.put_metadata(resolved.request, metadata)
+            await self.media_cache.put_metadata(request, metadata)
         except Exception:  # noqa: BLE001
             return
-
-    async def _register_materialization_user(
-        self, key: str
-    ) -> tuple[MaterializedItem | None, bool]:
-        async with self._materialized_lock:
-            ready = self._materialized_ready.get(key)
-            if ready is not None:
-                ready.users += 1
-                return ready.item, True
-            self._materialized_pending_users[key] = (
-                self._materialized_pending_users.get(key, 0) + 1
-            )
-            return None, True
-
-    async def _publish_materialization(self, key: str, item: MaterializedItem) -> None:
-        async with self._materialized_lock:
-            if key not in self._materialized_ready:
-                users = self._materialized_pending_users.pop(key, 0)
-                self._materialized_ready[key] = _ReadyMaterialization(item, users)
-
-    async def _release_materialization_user(
-        self,
-        key: str,
-        item: MaterializedItem | None,
-        *,
-        registered: bool,
-    ) -> None:
-        if not registered:
-            return
-        release: MaterializedItem | None = None
-        async with self._materialized_lock:
-            ready = self._materialized_ready.get(key)
-            if ready is None:
-                pending = self._materialized_pending_users.get(key, 0) - 1
-                if pending > 0:
-                    self._materialized_pending_users[key] = pending
-                else:
-                    self._materialized_pending_users.pop(key, None)
-            else:
-                ready.users -= 1
-                if ready.users <= 0:
-                    self._materialized_ready.pop(key, None)
-                    release = ready.item
-        if release is not None:
-            await release.release(delete=True)
 
 
 def build_media_request(
@@ -1406,7 +1171,11 @@ def _validate_stream_codecs(
     }
     if expected_video and not expected_video.intersection(actual_video):
         raise ArtifactValidationError("final video codec does not match")
-    if expected_audio and not expected_audio.intersection(actual_audio):
+    if (
+        candidate.mux_mode != "mute-mp4"
+        and expected_audio
+        and not expected_audio.intersection(actual_audio)
+    ):
         raise ArtifactValidationError("final audio codec does not match")
 
 
@@ -1711,25 +1480,35 @@ def _project_album_selection(
         raise MediaResolutionError(
             f"{candidate.provider or 'provider'}: album selection is unavailable"
         )
-    try:
-        items = tuple(candidate.items[index] for index in selection)
-    except IndexError as error:
+    if any(index >= len(candidate.items) for index in selection):
         raise MediaResolutionError(
             f"{candidate.provider or 'provider'}: album selection is out of range"
-        ) from error
-    sources_by_url = {source.url: source for source in candidate.sources}
-    sources = tuple(
-        replace(source, format_id=str(output_index))
-        if (source := sources_by_url.get(item.url)) is not None
-        else MediaSource(
-            format_id=str(output_index),
-            url=item.url,
-            container=item.container,
-            filesize_bytes=item.filesize_bytes,
         )
-        for output_index, item in enumerate(items)
-    )
-    return replace(candidate, items=items, sources=sources)
+    return _album_items(candidate, selection)
+
+
+def _album_items(candidate: MediaCandidate, selection: Sequence[int]) -> MediaCandidate:
+    sources_by_url = {source.url: source for source in candidate.sources}
+    items = tuple(candidate.items[index] for index in selection)
+    sources = []
+    for output, index in enumerate(selection):
+        item = candidate.items[index]
+        source: MediaSource | None
+        if index < len(candidate.sources) and candidate.sources[index].url == item.url:
+            source = candidate.sources[index]
+        else:
+            source = sources_by_url.get(item.url)
+        if source is None:
+            source = MediaSource(
+                format_id=str(output),
+                url=item.url,
+                container=item.container,
+                filesize_bytes=item.filesize_bytes,
+            )
+        elif source.format_id != str(output):
+            source = replace(source, format_id=str(output))
+        sources.append(source)
+    return replace(candidate, items=items, sources=tuple(sources))
 
 
 def _validate_delivery_scope(request: MediaRequest, target: DeliveryTarget) -> None:
@@ -1742,25 +1521,12 @@ def _materialization_candidates(
 ) -> tuple[MediaCandidate, ...]:
     if not candidates:
         raise MediaResolutionError("resolved media contains no candidates")
-    normalized: list[MediaCandidate] = []
-    for candidate in candidates:
-        if not candidate.items:
-            normalized.append(candidate)
-            continue
-        sources_by_url = {source.url: source for source in candidate.sources}
-        sources = tuple(
-            replace(source, format_id=str(index))
-            if (source := sources_by_url.get(item.url)) is not None
-            else MediaSource(
-                format_id=str(index),
-                url=item.url,
-                container=item.container,
-                filesize_bytes=item.filesize_bytes,
-            )
-            for index, item in enumerate(candidate.items)
-        )
-        normalized.append(replace(candidate, sources=sources))
-    return tuple(normalized)
+    return tuple(
+        _album_items(candidate, range(len(candidate.items)))
+        if candidate.items
+        else candidate
+        for candidate in candidates
+    )
 
 
 def _slideshow_soundtrack(
@@ -1846,21 +1612,6 @@ def _merge_receipts(
     else:
         status = DeliveryStatus.PARTIAL
     return DeliveryReceipt(original.target, items, status)
-
-
-async def _await_preserving_cancellation(operation: Awaitable[Any]) -> Any:
-    """Finish ownership cleanup/publication, then restore caller cancellation."""
-    task: asyncio.Future[Any] = asyncio.ensure_future(operation)
-    cancellation: asyncio.CancelledError | None = None
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError as error:
-            cancellation = error
-    result = task.result()
-    if cancellation is not None:
-        raise cancellation
-    return result
 
 
 def _parse_clip(value: ClipInterval | str | None) -> ClipInterval | None:

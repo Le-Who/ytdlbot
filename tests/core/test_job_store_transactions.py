@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -50,6 +52,105 @@ async def running_job(path: Path) -> JobStore:
     assert await store.acquire_worker("worker", lease_seconds=60)
     assert await store.claim_next("worker", lease_seconds=60) is not None
     return store
+
+
+@pytest.mark.parametrize("operation", ["reserve", "renew", "complete", "probe"])
+async def test_expiry_while_waiting_for_sqlite_writer(tmp_path, monkeypatch, operation):
+    now = 0
+    store = JobStore(tmp_path / "jobs.sqlite3", clock=lambda: now)
+    await store.accept_update({"update_id": 1})
+    assert await store.claim_next("first", lease_seconds=1)
+    blocked = threading.Event()
+    connect = store._connect
+
+    def observed():
+        db = connect()
+        db.set_trace_callback(
+            lambda sql: blocked.set() if sql == "BEGIN IMMEDIATE" else None
+        )
+        return db
+
+    monkeypatch.setattr(store, "_connect", observed)
+    attempt = {
+        "reserve": lambda: store.begin_delivery_attempts(
+            "1", ("item",), owner_id="first"
+        ),
+        "renew": lambda: store.renew_worker("first"),
+        "complete": lambda: store.complete("1", owner_id="first"),
+        "probe": store.write_probe,
+    }[operation]
+    with closing(connect()) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        task = asyncio.create_task(attempt())
+        try:
+            assert await asyncio.to_thread(blocked.wait, 2)
+            now = 1
+        finally:
+            writer.rollback()
+    if operation == "probe":
+        with pytest.raises(RuntimeError, match="worker lease"):
+            await task
+    else:
+        assert not await task
+    assert await store.claim_next("second")
+    assert await store.should_deliver("1", item_key="item")
+
+
+async def test_unowned_write_cannot_reopen_a_worker_reservation(tmp_path):
+    store = await running_job(tmp_path / "jobs.sqlite3")
+    attempt = await store.begin_delivery_attempts("701", ("item",), owner_id="worker")
+    assert attempt
+    assert (
+        await store.record_delivery("701", "failed", item_key="item")
+        is DeliveryOutcome.UNCERTAIN
+    )
+    assert not await store.begin_delivery_attempts("701", ("item",), owner_id="worker")
+    assert await store.finalize_delivery_attempt(
+        "701", attempt, {"item": (DeliveryOutcome.SUCCESS, None)}, owner_id="worker"
+    )
+
+
+@pytest.mark.parametrize("duration", [float("nan"), float("inf")])
+async def test_nonfinite_lease_never_strands_inbox(tmp_path, duration):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    await store.accept_update({"update_id": 1})
+    with pytest.raises(ValueError):
+        await store.claim_next("worker", lease_seconds=duration)
+    assert await store.claim_next("replacement")
+
+
+async def test_reclaim_with_same_worker_id_cannot_finalize_prior_send(tmp_path):
+    now = 0
+    store = JobStore(tmp_path / "jobs.sqlite3", clock=lambda: now)
+    await store.accept_update({"update_id": 1})
+    assert await store.claim_next("worker", lease_seconds=1)
+    attempt = await store.begin_delivery_attempts("1", ("item",), owner_id="worker")
+    assert attempt
+    now = 1
+    assert await store.claim_next("worker")
+    assert not await store.finalize_delivery_attempt(
+        "1", attempt, {"item": (DeliveryOutcome.FAILED, None)}, owner_id="worker"
+    )
+    assert not await store.should_deliver("1", item_key="item")
+    assert await store.begin_delivery_attempts("1", ("other",), owner_id="worker")
+
+
+async def test_fifo_skips_ineligible_jobs_and_sorts_ties_before_limit(tmp_path):
+    now = 0
+    store = JobStore(tmp_path / "jobs.sqlite3", clock=lambda: now)
+    for update_id in (7, 4, 2, 5, 1, 3):
+        await store.accept_update({"update_id": update_id})
+    assert (await store.claim_next("worker", lease_seconds=1)).id == "1"
+    assert (await store.claim_next("worker")).id == "2"
+    await store.record_delivery("3", "uncertain")
+    await store.checkpoint("5", {"stage": "retry"})
+    now = 1
+    await store.accept_update({"update_id": 0})
+    first = await store.claim_recoverable_jobs("worker", limit=3)
+    assert [job.update_id for job in first] == [1, 4, 5]
+    assert first[-1].checkpoint == {"stage": "retry"}
+    rest = await store.claim_recoverable_jobs("worker")
+    assert [job.update_id for job in rest] == [7, 0]
 
 
 async def test_locked_admission_closes_failed_transaction_and_remains_retryable(
@@ -135,12 +236,13 @@ async def test_receipt_commit_failure_preserves_uncertainty_across_restart(
 ):
     path = tmp_path / "jobs.sqlite3"
     store = await running_job(path)
-    assert await store.begin_delivery_attempts("701", ("item",), owner_id="worker")
+    attempt = await store.begin_delivery_attempts("701", ("item",), owner_id="worker")
+    assert attempt
     connections = observe_connections(monkeypatch, store, fail_commit=True)
 
     with pytest.raises(sqlite3.OperationalError, match="during commit"):
         await store.finalize_delivery_attempt(
-            "701", "item", outcome, owner_id="worker", delivery_id="message:123"
+            "701", attempt, {"item": (outcome, "message:123")}, owner_id="worker"
         )
 
     assert len(connections) == 1

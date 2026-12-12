@@ -27,7 +27,7 @@ from app.core.models import DownloadContext
 from app.core.process import process_owner_scope
 from app.core.texts import Texts
 from app.core.user_prefs import get_prefs
-from app.core.utils import extract_url_from_update
+from app.core.utils import extract_url_from_update, matches_url_host
 from app.services.cobalt import CobaltResult, CobaltService
 from app.services.instagram import (
     InstagramService,
@@ -43,7 +43,7 @@ from app.services.ytdlp.exceptions import (
     VideoNotFoundError,
 )
 from app.services.ytdlp.models import ExtractionResult
-from app.services.ytdlp.parsers import classify_tiktok_content
+from app.services.ytdlp.parsers import _is_tiktok, classify_tiktok_content
 from app.services.ytdlp.service import FormatItem
 
 logger = logging.getLogger("app.bot.messages")
@@ -224,8 +224,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             )
         return
 
-    is_twitter_url = "x.com" in text.lower() or "twitter.com" in text.lower()
-    if is_twitter_url:
+    if matches_url_host(text, "x.com", "twitter.com"):
         with process_owner_scope(parse_token):
             handled = await _handle_twitter(update, context, text, parse_token, section)
         if handled:
@@ -289,7 +288,7 @@ async def _complete_message_parse(
     status_msg = await msg.reply_text(Texts.SEARCHING, reply_markup=kb_cancel)
     await state.cancel_cache.delete(parse_token)
 
-    is_tiktok_url = "tiktok" in text.lower()
+    is_tiktok_url = _is_tiktok(text)
     is_tiktok_api_success = False
     is_slideshow = False
     tiktok_api_res: TikWMResult | CobaltResult | None = None
@@ -429,9 +428,9 @@ async def _complete_message_parse(
                             thumbnail_url = result.thumbnail_url
                             _platform = (
                                 "youtube"
-                                if "youtu" in text
+                                if matches_url_host(text, "youtube.com", "youtu.be")
                                 else "tiktok"
-                                if "tiktok" in text
+                                if is_tiktok_url
                                 else "other"
                             )
                             _m.extraction_duration.observe(

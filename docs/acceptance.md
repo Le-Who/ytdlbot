@@ -14,6 +14,11 @@ from the current production IP.
 
 ## Offline acceptance
 
+The [delivery and media review](testing/2026-12-12-delivery-and-media-review.md)
+covers the current SQLite transitions, late completions, rollback and bounded
+model for one durable item. The [earlier review](testing/2026-12-12-performance-and-invariants.md)
+covers the Telegram response fixtures and cancellation schedules.
+
 Run the aggregate gate with:
 
 ```sh

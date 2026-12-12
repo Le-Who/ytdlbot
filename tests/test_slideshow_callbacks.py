@@ -4,7 +4,9 @@ from unittest.mock import AsyncMock
 """Tests for slideshow callbacks and downloader methods."""
 
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 
 
 class AsyncMockCache(dict):
@@ -133,6 +135,90 @@ class TestSlideshowCallbacks(unittest.IsolatedAsyncioTestCase):
             mock_convert.assert_awaited_once_with(mock_result.images, mock_result.audio)
             mock_send.assert_awaited_once()
             self.update.callback_query.delete_message.assert_awaited()
+
+    async def test_cancelled_send_releases_converted_slideshow_and_inputs(self):
+        self.update.callback_query.data = f"slideshow|{SLIDESHOW_VIDEO_FORMAT_ID}"
+        with tempfile.TemporaryDirectory() as temp:
+            video = Path(temp) / "converted.mp4"
+            video.write_bytes(b"movie")
+            result = SlideshowResult(images=["one.jpg"])
+            with (
+                patch.object(
+                    callbacks.MediaSender,
+                    "download_slideshow",
+                    return_value=(result, None),
+                ),
+                patch.object(
+                    callbacks.MediaSender, "images_to_video", return_value=str(video)
+                ),
+                patch.object(
+                    callbacks.MediaSender,
+                    "send_file",
+                    side_effect=asyncio.CancelledError,
+                ),
+                patch.object(callbacks.MediaSender, "cleanup_slideshow") as cleanup,
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                await callbacks.on_slideshow(self.update, self.context)
+            cleanup.assert_called_once_with(result)
+            self.assertFalse(video.exists())
+            async with asyncio.timeout(1):
+                for _ in range(5):
+                    await state.download_sem.acquire()
+            for _ in range(5):
+                state.download_sem.release()
+
+    async def test_tikwm_inputs_released_without_deleting_sibling(self):
+        self.update.callback_query.data = "m2|apislide|test|photo"
+        state.link_cache["test"] = {
+            "page_url": "https://example.org",
+            "api_source": "tikwm",
+            "api_json": {"status": "picker"},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            image, sound, sibling = (
+                Path(temp) / name for name in ("slide.jpg", "audio.mp3", "keep")
+            )
+            for file in (image, sound, sibling):
+                file.touch()
+            with (
+                patch(
+                    "app.services.tikwm.TikWMService.download_slideshow",
+                    return_value=([str(image)], str(sound)),
+                ),
+                patch.object(
+                    callbacks.MediaSender, "send_slideshow_photos", return_value=True
+                ),
+            ):
+                await callbacks.on_slideshow(self.update, self.context)
+            self.assertEqual(list(Path(temp).iterdir()), [sibling])
+            self.update.callback_query.delete_message.assert_awaited_once()
+
+    async def test_cobalt_picker_survives_cache_round_trip(self):
+        from app.core.models import DownloadContext
+        from app.core.storage.redis_storage import RedisStorage
+        from app.services.cobalt import CobaltPickerItem, CobaltResult
+
+        self.update.callback_query.data = "m2|apislide|test|photo"
+        result = CobaltResult(
+            "picker", picker=[CobaltPickerItem("photo", "https://example.org/image")]
+        )
+        payload = DownloadContext(
+            "https://example.org", api_source="cobalt", api_json=result.__dict__
+        )
+        state.link_cache["test"] = RedisStorage._decode(RedisStorage._encode(payload))
+        with (
+            patch(
+                "app.services.cobalt.CobaltService.download_slideshow",
+                return_value=(["image"], None),
+            ) as download,
+            patch.object(
+                callbacks.MediaSender, "send_slideshow_photos", return_value=True
+            ),
+            patch.object(callbacks.MediaSender, "cleanup_slideshow"),
+        ):
+            await callbacks.on_slideshow(self.update, self.context)
+        download.assert_awaited_once_with(result)
 
     async def test_on_slideshow_download_error(self):
         """Download failure should show error to user."""

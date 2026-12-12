@@ -64,6 +64,15 @@ class TestYtDlpServiceListFormats(unittest.IsolatedAsyncioTestCase):
                 await self.service.list_formats("http://example.com/live")
             self.assertIn("прямая трансляция", str(cm.exception))
 
+    async def test_live_stream_extractor_error_reaches_the_live_stream_handler(self):
+        error = LiveStreamError("broadcast in progress")
+        with (
+            patch.object(self.service, "extract", side_effect=error),
+            self.assertRaises(LiveStreamError) as cm,
+        ):
+            await self.service.list_formats("https://youtube.com/live/video")
+        self.assertIs(cm.exception, error)
+
     async def test_access_denied_exception(self):
         """Test that AccessDeniedError is re-raised correctly."""
         with patch.object(self.service, "extract", new_callable=AsyncMock) as mock_ext:

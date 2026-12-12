@@ -4,7 +4,6 @@ Instagram Service — Stories & Highlights with Rich Selection UX
 Uses curl_cffi for Instagram's web and mobile APIs.
 """
 
-import asyncio
 import base64
 import json
 import logging
@@ -23,43 +22,13 @@ from curl_cffi.requests import AsyncSession, Response
 from curl_cffi.requests.exceptions import HTTPError
 
 from app.core import state
-from app.core.asyncio_utils import await_owned
 from app.core.config import IG_SESSIONS_B64, TEMP_DIR
-from app.core.policy import max_media_file_bytes
 from app.core.utils import safe_remove
+from app.services._legacy_stream import stream_response
 
 __all__ = ["IGHighlight", "IGStoryItem", "InstagramService", "parse_instagram_url"]
 
 logger = logging.getLogger("app.services.instagram")
-MAX_MEDIA_BYTES = max_media_file_bytes()
-
-
-async def _stream_media_response(response: Response, out_path: str) -> None:
-    """Keep disk ownership until the complete bounded response is validated."""
-    encoding = response.headers.get("Content-Encoding")
-    identity_encoding = not isinstance(encoding, str) or encoding.strip().lower() in {
-        "",
-        "identity",
-    }
-    declared = response.headers.get("Content-Length")
-    expected = (
-        int(declared)
-        if identity_encoding and isinstance(declared, (str, int))
-        else None
-    )
-    if expected is not None and (expected < 0 or expected > MAX_MEDIA_BYTES):
-        raise ValueError("invalid media response length")
-    written = 0
-    with open(out_path, "wb") as output:  # noqa: ASYNC230
-        async for chunk in response.aiter_content():
-            if not chunk:
-                continue
-            written += len(chunk)
-            if written > MAX_MEDIA_BYTES:
-                raise ValueError("media exceeds configured byte limit")
-            await await_owned(asyncio.to_thread(output.write, chunk))
-    if written == 0 or (expected is not None and written != expected):
-        raise ValueError("empty or truncated media response")
 
 
 @dataclass
@@ -583,13 +552,12 @@ class InstagramService:
                 if resp.status_code != 200:
                     return None, f"⚠️ Ошибка CDN Instagram: {resp.status_code}"
 
-                await _stream_media_response(resp, out_path)
+                await stream_response(resp, out_path, chunk_size=None)
             completed = True
             return out_path, None
 
         except Exception as e:  # noqa: BLE001
             logger.error("[INSTAGRAM] Download error: %s", e)
-            safe_remove(out_path)
             return None, "⚠️ Внутренняя ошибка загрузки."
         finally:
             if not completed:
@@ -598,14 +566,6 @@ class InstagramService:
     @classmethod
     async def download_post(cls, url: str) -> tuple[str | None, str | None]:
         """Download post/reel via Cobalt with native authenticated fallback."""
-        import os
-        import uuid
-
-        from curl_cffi.requests import AsyncSession
-
-        from app.core.config import TEMP_DIR
-        from app.core.utils import safe_remove
-
         out_path = os.path.join(TEMP_DIR, f"ig_fallback_{uuid.uuid4().hex}.mp4")
         video_url = None
 
@@ -741,13 +701,12 @@ class InstagramService:
                         f"⚠️ Ошибка сети при скачивании медиа (CDN: {resp.status_code})",
                     )
 
-                await _stream_media_response(resp, out_path)
+                await stream_response(resp, out_path, chunk_size=None)
             completed = True
             return out_path, None
 
         except Exception as e:  # noqa: BLE001
             logger.error("[INSTAGRAM] Post video pipe error: %s", e)
-            safe_remove(out_path)
             return None, "⚠️ Ошибка скачивания видео потока."
         finally:
             if not completed:

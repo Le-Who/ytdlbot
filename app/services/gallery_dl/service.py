@@ -29,6 +29,8 @@ class SlideshowResult:
     images: list[str] = field(default_factory=list)
     audio: str | None = None
     title: str = ""
+    directory: str | None = None
+    loose_files: bool = False
 
 
 class GalleryDlService:
@@ -232,4 +234,6 @@ class GalleryDlService:
             "yes" if audio else "no",
         )
 
-        return SlideshowResult(images=images, audio=audio, title=title), None
+        return SlideshowResult(
+            images=images, audio=audio, title=title, directory=output_dir
+        ), None

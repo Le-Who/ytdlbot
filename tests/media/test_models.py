@@ -181,6 +181,18 @@ def test_non_finite_clip_time_raises_typed_error(clip_value: str):
         MediaRequest.from_url(f"https://youtube.com/watch?v=abc123&t={clip_value}")
 
 
+@pytest.mark.parametrize(("value", "seconds"), [("0s", 0), ("1H2M3S", 3723)])
+def test_clock_units_are_valid_clip_starts(value, seconds):
+    request = MediaRequest.from_url(f"https://youtu.be/abc123?t={value}")
+    assert request.clip == ClipInterval(seconds)
+
+
+@pytest.mark.parametrize("value", ["1..2s", ".s", "1s2s", "2m1h", "1%C5%BF"])
+def test_malformed_clip_components_are_typed_errors(value):
+    with pytest.raises(UnsupportedMediaUrlError):
+        MediaRequest.from_url(f"https://youtu.be/abc123?t={value}")
+
+
 def test_reversed_youtube_query_clip_raises_typed_error():
     with pytest.raises(UnsupportedMediaUrlError):
         MediaRequest.from_url("https://youtube.com/watch?v=abc123&t=20&end=10")

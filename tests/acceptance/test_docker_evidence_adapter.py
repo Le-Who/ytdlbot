@@ -406,9 +406,13 @@ async def test_candidate_cancellation_waits_for_the_owned_job_and_preserves_rece
         if payload["update_id"] != update_id:
             other_processed.set()
             return
-        await begin_current_delivery(("sent", "failed", "in-flight"))
-        await record_current_delivery("sent", DeliveryOutcome.SUCCESS, delivery_id="42")
-        await record_current_delivery("failed", DeliveryOutcome.FAILED)
+        attempt = await begin_current_delivery(("sent", "failed", "in-flight"))
+        await record_current_delivery(
+            attempt, {"sent": (DeliveryOutcome.SUCCESS, "42")}
+        )
+        await record_current_delivery(
+            attempt, {"failed": (DeliveryOutcome.FAILED, None)}
+        )
         owned_path.write_bytes(b"owned")
         entered.set()
         try:

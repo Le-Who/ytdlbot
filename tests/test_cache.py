@@ -106,6 +106,27 @@ class TestFileTTLCache(unittest.TestCase):
         cache.clear()
         self.assertEqual(evicted, ["shared.mp4"])
 
+    def test_cleanup_does_not_change_which_file_was_least_recently_used(self):
+        evicted = []
+        cache = FileTTLCache(maxsize=3, ttl=60, on_eviction=evicted.append)
+        cache.update(a="a.mp4", b="b.mp4", c="c.mp4")
+        self.assertEqual(cache["a"], "a.mp4")
+        cache["d"] = "d.mp4"
+        cache["e"] = "e.mp4"
+        self.assertEqual(evicted, ["b.mp4", "c.mp4"])
+        self.assertEqual(cache["a"], "a.mp4")
+
+    def test_expired_alias_deleted_before_expire_is_released_once(self):
+        now = [0]
+        evicted = []
+        cache = FileTTLCache(2, 1, timer=lambda: now[0], on_eviction=evicted.append)
+        cache["first"] = cache["second"] = "shared.mp4"
+        now[0] = 1
+        with self.assertRaises(KeyError):
+            del cache["first"]
+        cache.expire()
+        self.assertEqual(evicted, ["shared.mp4"])
+
 
 if __name__ == "__main__":
     unittest.main()

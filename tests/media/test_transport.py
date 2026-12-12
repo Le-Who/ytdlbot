@@ -1971,3 +1971,88 @@ async def test_both_failed_candidates_raise_redacted_error(tmp_path: Path) -> No
         )
 
     assert "secret" not in str(captured.value)
+
+
+async def test_adopt_invalid_container_preserves_source_and_budget(tmp_path):
+    source = tmp_path / "input.mp4"
+    source.write_bytes(b"media")
+    media, _ = transport(tmp_path, [])
+    with pytest.raises(DownloadFailed, match="container"):
+        await media.adopt_local(
+            request(), source, replace(source_candidate(), container="no/format")
+        )
+    assert source.read_bytes() == b"media"
+    assert media.disk_budget.reserved_bytes == 0
+
+
+async def test_repeated_cancel_joins_response_cleanup(tmp_path):
+    response = CancellationResistantCloseResponse()
+    media, _ = transport(tmp_path, [response])
+    task = asyncio.create_task(media.probe(source_candidate().url))
+    await asyncio.wait_for(response.close_started.wait(), timeout=2)
+    try:
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        response.release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert response.closed
+
+
+@pytest.mark.parametrize("content_range", [None, "bytes 0-11/36", "bytes 2-13/14"])
+async def test_download_rejects_incomplete_unsolicited_range(tmp_path, content_range):
+    response = FakeResponse(
+        status_code=206,
+        headers={"Content-Length": "12"},
+        chunks=(b"\x00\x00\x00\x18ftypisom",),
+    )
+    if content_range:
+        response.headers["Content-Range"] = content_range
+    media, client = transport(
+        tmp_path, [FakeResponse(), response], first_byte_timeout=5
+    )
+    with pytest.raises(DownloadFailed):
+        await media.materialize(request(), [source_candidate(size=None)])
+    assert response.closed and client.active == 0
+    assert media.disk_budget.reserved_bytes == 0
+    assert not list(tmp_path.iterdir())
+
+
+async def test_download_accepts_complete_unsolicited_range(tmp_path):
+    payload = b"\x00\x00\x00\x18ftypisom"
+    response = FakeResponse(
+        status_code=206, headers={"Content-Range": "bytes 0-11/12"}, chunks=(payload,)
+    )
+    media, _ = transport(tmp_path, [FakeResponse(), response], first_byte_timeout=5)
+    item = await media.materialize(request(), [source_candidate(size=None)])
+    try:
+        assert item.paths[0].read_bytes() == payload
+    finally:
+        await item.release(delete=True)
+
+
+async def test_adopt_cleanup_failure_still_returns_budget(tmp_path, monkeypatch):
+    source = tmp_path / "input.mp4"
+    source.write_bytes(b"media")
+    media, _ = transport(tmp_path, [])
+    real_unlink = Path.unlink
+
+    def fail_unlink(path, **kwargs):
+        if path.suffix == ".mp4" and path != source:
+            raise PermissionError("file in use")
+        real_unlink(path, **kwargs)
+
+    async def fail_finalize(*args):
+        raise DownloadFailed("transform failed")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    monkeypatch.setattr(media, "_finalize_candidate", fail_finalize)
+    with pytest.raises(PermissionError, match="file in use"):
+        await media.adopt_local(
+            request(), source, replace(source_candidate(), container="mp4")
+        )
+    assert media.disk_budget.reserved_bytes == 0
+    assert not list(tmp_path.glob("*.lease"))

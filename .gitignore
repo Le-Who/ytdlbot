@@ -26,6 +26,9 @@ skills/
 !/.agents/skills/delete-comment/
 /.agents/skills/delete-comment/*
 !/.agents/skills/delete-comment/SKILL.md
+!/.agents/skills/verify-durable-delivery/
+/.agents/skills/verify-durable-delivery/*
+!/.agents/skills/verify-durable-delivery/SKILL.md
 .Jules/
 
 Thumbs.db

@@ -1,4 +1,3 @@
-import asyncio
 import unittest
 
 from app.core.storage.memory import MemoryStorage
@@ -19,11 +18,17 @@ class TestMemoryStorage(unittest.IsolatedAsyncioTestCase):
         result = await self.storage.get("missing_key")
         self.assertIsNone(result)
 
-    async def test_set_ttl_ignored(self):
-        """The ttl parameter passed to set is ignored, but set works."""
-        await self.storage.set("key2", "value2", ttl=100)
-        result = await self.storage.get("key2")
-        self.assertEqual(result, "value2")
+    async def test_set_ttl_override(self):
+        now = 0
+        storage = MemoryStorage(maxsize=2, ttl=600, clock=lambda: now)
+        await storage.set("default", "a", ttl=0)
+        await storage.set("short", "b", ttl=300)
+        self.assertEqual(await storage.get("short"), "b")
+        now = 300
+        self.assertIsNone(await storage.get("short"))
+        self.assertEqual(await storage.get("default"), "a")
+        now = 600
+        self.assertIsNone(await storage.get("default"))
 
     async def test_delete_key(self):
         """Store a value, delete it, and ensure it's removed."""
@@ -60,14 +65,15 @@ class TestMemoryStorage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.storage.get("key4"), "val4")
 
     async def test_ttl_expiration(self):
-        """Store a value, wait for ttl to expire, and ensure it's removed."""
-        await self.storage.set("key1", "val1")
-
-        self.assertEqual(await self.storage.get("key1"), "val1")
-
-        await asyncio.sleep(1.1)
-
-        self.assertIsNone(await self.storage.get("key1"))
+        now = 0
+        storage = MemoryStorage(maxsize=2, ttl=1, clock=lambda: now)
+        await storage.set("key1", "val1")
+        await storage.set("key2", "old")
+        await storage.set("key2", "val2", ttl=100)
+        self.assertEqual(await storage.get("key1"), "val1")
+        now = 1
+        self.assertIsNone(await storage.get("key1"))
+        self.assertEqual(await storage.get("key2"), "val2")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 
+from app.core.asyncio_utils import await_owned
 from app.core.metrics import metrics
 
 from .models import MediaCandidate, MediaRequest
@@ -62,36 +63,27 @@ class RaceResult:
 async def _resolve(
     route: ProviderRoute, request: MediaRequest, timeout: float, sleep: Sleeper
 ) -> list[MediaCandidate]:
-    async def resolve_safely() -> list[MediaCandidate] | ProviderError:
-        try:
-            return await route.provider.resolve(request)
-        except ProviderError as error:
-            return error
-        except Exception as error:  # noqa: BLE001
-            return ProviderError(FailureKind.INTERNAL, str(error))
+    async def resolve() -> list[MediaCandidate]:
+        return await route.provider.resolve(request)
 
-    async def expire_resolve() -> None:
-        await sleep(timeout)
-
-    outcome: list[MediaCandidate] | ProviderError
-    async with asyncio.TaskGroup() as group:
-        attempt = group.create_task(resolve_safely())
-        timer = group.create_task(expire_resolve())
-        try:
-            done, _ = await asyncio.wait(
-                (attempt, timer), return_when=asyncio.FIRST_COMPLETED
-            )
-            outcome = (
-                attempt.result()
-                if attempt in done
-                else ProviderError(FailureKind.TRANSIENT, "provider resolve timeout")
-            )
-        finally:
-            attempt.cancel()
-            timer.cancel()
-    if isinstance(outcome, ProviderError):
-        raise outcome
-    return outcome
+    timer = asyncio.ensure_future(sleep(timeout))
+    attempt = asyncio.create_task(resolve())
+    try:
+        done, _ = await asyncio.wait(
+            (attempt, timer), return_when=asyncio.FIRST_COMPLETED
+        )
+        if attempt in done:
+            return attempt.result()
+        timer.result()
+        raise ProviderError(FailureKind.TRANSIENT, "provider resolve timeout")
+    except ProviderError:
+        raise
+    except Exception as error:
+        raise ProviderError(FailureKind.INTERNAL, str(error)) from error
+    finally:
+        attempt.cancel()
+        timer.cancel()
+        await await_owned(asyncio.gather(attempt, timer, return_exceptions=True))
 
 
 async def race_candidates(
@@ -126,7 +118,7 @@ async def race_candidates(
     ]
     retry_order = count(len(eligible))
     heavy = [route for route in eligible if route.provider.is_heavy]
-    cheap_count = min(2, sum(not route.provider.is_heavy for route in eligible))
+    cheap_count = min(2, len(cheap))
     pending = cheap_count + bool(heavy)
     finished: asyncio.Future[CandidateWinner | None] = (
         asyncio.get_running_loop().create_future()

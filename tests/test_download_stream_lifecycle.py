@@ -376,3 +376,59 @@ async def test_http_disconnect_before_body_with_receive_listener(
     finally:
         await response.body_iterator.aclose()
         await manager.__aexit__(None, None, None)
+
+
+@pytest.mark.parametrize("mode", ["file", "video", "gif"])
+async def test_http_size_limit_aborts_instead_of_successful_eof(
+    admitted_download, tmp_path, monkeypatch, mode
+):
+    context, request = admitted_download
+    monkeypatch.setattr(routes, "max_media_file_bytes", lambda **kwargs: 2)
+    monkeypatch.setattr(routes, "CHUNK_SIZE", 2)
+    path = tmp_path / "grown.mp4"
+    path.write_bytes(b"abc")
+    released = []
+
+    @asynccontextmanager
+    async def materialize(media_request):
+        try:
+            yield SimpleNamespace(paths=(path,), size_bytes=2, renew_lease=lambda: None)
+        finally:
+            released.append(True)
+
+    @asynccontextmanager
+    async def run(command, **kwargs):
+        try:
+            yield SimpleNamespace(proc=_Process((b"ab", b"c"), 0))
+        finally:
+            released.append(True)
+
+    if mode == "file":
+        monkeypatch.setattr(
+            routes.state,
+            "media_pipeline",
+            SimpleNamespace(open_materialized=materialize),
+        )
+    else:
+        if mode == "gif":
+            context.format_id = GIF_FORMAT_ID
+        monkeypatch.setattr(routes, "run_subprocess", run)
+        monkeypatch.setattr(
+            routes.state,
+            "ytdlp",
+            SimpleNamespace(build_command=lambda *args, **kwargs: ["extractor"]),
+        )
+    response = await routes.download("token", request)
+    sent = []
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            sent.append(message)
+
+    with pytest.raises(RuntimeError, match="size limit"):
+        await response(
+            {"type": "http", "asgi": {"spec_version": "2.4"}}, AsyncMock(), send
+        )
+    assert [message["body"] for message in sent] == [b"ab"]
+    assert sent[0]["more_body"]
+    assert len(released) == (2 if mode == "gif" else 1)

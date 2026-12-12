@@ -23,8 +23,8 @@ from curl_cffi.requests import AsyncSession
 
 from app.core.asyncio_utils import await_owned
 from app.core.config import TEMP_DIR
-from app.core.policy import max_media_file_bytes
 from app.core.utils import safe_remove
+from app.services._legacy_stream import stream_response
 from app.services.media.providers.http import (
     CurlProviderTransport,
     HttpTransport,
@@ -38,9 +38,6 @@ if TYPE_CHECKING:
     from app.services.media.models import MediaCandidate, MediaRequest
 
 logger = logging.getLogger("app.services.pinterest")
-
-CHUNK_SIZE = 512 * 1024
-MAX_MEDIA_BYTES = max_media_file_bytes()
 
 
 class PinterestProvider:
@@ -140,8 +137,6 @@ class PinterestNativeService:
                 response = await session.get(
                     url, impersonate="chrome", timeout=10, allow_redirects=True
                 )
-        except (TimeoutError, OSError) as error:
-            raise ProviderError(FailureKind.TRANSIENT, str(error)) from error
         except Exception as error:
             raise ProviderError(FailureKind.TRANSIENT, str(error)) from error
 
@@ -353,37 +348,7 @@ async def _stream_download(direct_url: str, prefix: str, ext: str) -> str | None
                 )
                 return None
 
-            encoding = resp.headers.get("Content-Encoding")
-            identity_encoding = not isinstance(
-                encoding, str
-            ) or encoding.strip().lower() in {
-                "",
-                "identity",
-            }
-            declared = resp.headers.get("Content-Length")
-            expected = (
-                int(declared)
-                if identity_encoding and isinstance(declared, (str, int))
-                else None
-            )
-            if expected is not None and (expected < 0 or expected > MAX_MEDIA_BYTES):
-                raise ValueError("invalid media response length")
-            total_bytes = 0
-
-            def _write_chunks(path: str, data: bytes) -> None:
-                mode = "ab" if os.path.exists(path) else "wb"
-                with open(path, mode) as f:
-                    f.write(data)
-
-            async for chunk in resp.aiter_content():
-                if chunk:
-                    total_bytes += len(chunk)
-                    if total_bytes > MAX_MEDIA_BYTES:
-                        raise ValueError("media exceeds configured byte limit")
-                    await await_owned(asyncio.to_thread(_write_chunks, out_p, chunk))
-
-        if total_bytes == 0 or (expected is not None and total_bytes != expected):
-            raise ValueError("empty or truncated media response")
+            total_bytes = await stream_response(resp, out_p, chunk_size=None)
 
         logger.info(
             "[PINTEREST] Stream download OK: %.1f MB -> %s",
@@ -395,8 +360,6 @@ async def _stream_download(direct_url: str, prefix: str, ext: str) -> str | None
 
     except Exception as e:  # noqa: BLE001
         logger.warning("[PINTEREST] Stream download failed: %s", e)
-        if os.path.exists(out_p):
-            safe_remove(out_p)
         return None
     finally:
         if not completed:

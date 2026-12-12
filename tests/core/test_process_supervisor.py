@@ -771,3 +771,15 @@ async def test_cancellation_during_process_creation_joins_and_kills_late_child(
         supervisor.run([sys.executable, "-c", "print('reusable')"]), timeout=5
     )
     assert result.stdout.strip() == b"reusable"
+
+
+async def test_oversized_stderr_line_does_not_block_later_output():
+    supervisor = ProcessSupervisor(max_processes=1)
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; print('x'*1048576, file=sys.stderr); print('done', file=sys.stderr)",
+    ]
+    async with supervisor.open(command, timeout=5) as handle:
+        assert await handle.wait() == 0
+    assert handle.stderr_data[-1].strip() == b"done"

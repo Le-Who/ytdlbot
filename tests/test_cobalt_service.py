@@ -194,7 +194,9 @@ class TestCobaltService(unittest.IsolatedAsyncioTestCase):
 
         with (
             patch("app.services.cobalt.AsyncSession", return_value=mock_session),
-            patch("app.services.cobalt.open", unittest.mock.mock_open()) as m_open,
+            patch(
+                "app.services._legacy_stream.open", unittest.mock.mock_open()
+            ) as m_open,
         ):
             path = await CobaltService.download_file(
                 "https://cdn.example.com/video.mp4", "mp4"
@@ -272,6 +274,21 @@ class TestCobaltService(unittest.IsolatedAsyncioTestCase):
 from pathlib import Path
 
 import pytest
+
+
+async def test_unusable_picker_does_not_publish_or_retain_an_empty_slideshow(
+    tmp_path, monkeypatch
+):
+    from app.services import cobalt
+
+    monkeypatch.setattr(cobalt, "TEMP_DIR", str(tmp_path))
+    result = cobalt.CobaltResult(
+        status="picker", picker=[cobalt.CobaltPickerItem("photo", "")]
+    )
+    outcome = await cobalt.CobaltService.download_slideshow(result)
+
+    assert not list(tmp_path.iterdir())
+    assert outcome == (None, None)
 
 
 @pytest.mark.parametrize("failure", ["http", "stream"])

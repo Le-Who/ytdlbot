@@ -21,7 +21,9 @@ from curl_cffi.requests import AsyncSession, Response
 
 from app.core.asyncio_utils import await_owned
 from app.core.config import TEMP_DIR
-from app.core.utils import safe_remove
+from app.core.utils import matches_url_host, safe_remove
+from app.services._legacy_stream import InvalidBodyLength
+from app.services._legacy_stream import stream_response as _stream_response
 from app.services.media.transport import redact_url
 
 _tikwm_lock = asyncio.Lock()
@@ -35,42 +37,7 @@ logger = logging.getLogger("app.services.tikwm")
 API_BASE = "https://tikwm.com/api/"
 TIMEOUT = 15
 MAX_RETRIES = 3
-CHUNK_SIZE = 1024 * 1024
-MAX_MEDIA_BYTES = 2_000_000_000
 MIN_VIDEO_BYTES = 10 * 1024
-
-
-class _InvalidBodyLength(ValueError):
-    pass
-
-
-async def _stream_response(response: Response, output_path: str) -> int:
-    """Stream a response to disk without ever materializing the whole body."""
-    written = 0
-    output = open(output_path, "wb")  # noqa: ASYNC230, SIM115
-    try:
-        try:
-            async for chunk in response.aiter_content(chunk_size=CHUNK_SIZE):
-                if not chunk:
-                    continue
-                written += len(chunk)
-                if written > MAX_MEDIA_BYTES:
-                    raise ValueError("media exceeds 2,000,000,000 byte limit")
-                await await_owned(asyncio.to_thread(output.write, chunk))
-        finally:
-            await await_owned(asyncio.to_thread(output.close))
-        declared = response.headers.get("content-length")
-        if isinstance(declared, (str, int)):
-            try:
-                expected = int(declared)
-            except ValueError:
-                expected = -1
-            if expected >= 0 and written != expected:
-                raise _InvalidBodyLength("truncated media response")
-        return written
-    except BaseException:
-        safe_remove(output_path)
-        raise
 
 
 @dataclass
@@ -110,7 +77,7 @@ class TikWMService:
         Returns unified TikWMResult for Video or Picker (Slideshow).
         """
         _original_url = url
-        if "vm.tiktok.com/" in url or "vt.tiktok.com/" in url:
+        if matches_url_host(url, "vm.tiktok.com", "vt.tiktok.com"):
             try:
                 async with AsyncSession() as session:
                     head_resp = await session.head(
@@ -311,7 +278,7 @@ class TikWMService:
                     if resp.status_code == 200:
                         try:
                             content_size = await _stream_response(resp, output_path)
-                        except _InvalidBodyLength:
+                        except InvalidBodyLength:
                             pass
 
                 if resp.status_code != 200:
@@ -464,7 +431,7 @@ class TikWMService:
                 len(images),
             )
             audio_path = None
-            if res.audio_url:
+            if valid_paths and res.audio_url:
                 audio_path = await TikWMService.download_audio(res.audio_url)
             published = True
             return valid_paths, audio_path

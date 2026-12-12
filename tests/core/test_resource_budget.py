@@ -445,3 +445,11 @@ async def test_reservation_can_replace_corrupt_lease_under_target_lock(
         assert json.loads(Path(f"{target}.lease").read_text())["owner"] == "replacement"
     finally:
         await reservation.release()
+
+
+@pytest.mark.parametrize("ttl", [float("nan"), float("inf")])
+async def test_reservation_rejects_unreadable_lease_expiry(tmp_path, ttl):
+    budget = DiskBudget(tmp_path)
+    with pytest.raises(ValueError, match="TTL"):
+        await budget.reserve(10, lease_ttl=ttl)
+    assert budget.reserved_bytes == 0

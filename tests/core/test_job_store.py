@@ -243,7 +243,8 @@ async def test_unresolved_send_reservation_cannot_be_reopened(tmp_path, takeover
     store = JobStore(tmp_path / "jobs.sqlite3", clock=lambda: now[0])
     await store.accept_update(update_payload(303))
     assert await store.claim_next("worker-a", lease_seconds=1) is not None
-    assert await store.begin_delivery_attempts("303", ("item",), owner_id="worker-a")
+    attempt = await store.begin_delivery_attempts("303", ("item",), owner_id="worker-a")
+    assert attempt
     owner = "worker-a"
     if takeover:
         now[0] += 2
@@ -261,7 +262,7 @@ async def test_unresolved_send_reservation_cannot_be_reopened(tmp_path, takeover
     )
     assert (
         await store.finalize_delivery_attempt(
-            "303", "item", DeliveryOutcome.SUCCESS, owner_id=owner
+            "303", attempt, {"item": (DeliveryOutcome.SUCCESS, None)}, owner_id=owner
         )
     ) is (not takeover)
 
@@ -413,7 +414,7 @@ async def test_renew_claim_rejects_expired_or_lost_ownership(tmp_path, expiry):
         assert await store.acquire_worker("replacement")
     assert await store.renew_claim("502", "owner") is False
     assert (
-        await store.begin_delivery_attempts("502", ("item",), owner_id="owner") is False
+        await store.begin_delivery_attempts("502", ("item",), owner_id="owner") is None
     )
 
 

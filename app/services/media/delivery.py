@@ -6,7 +6,7 @@ import hashlib
 import io
 import logging
 import os
-from collections.abc import Iterator, Sequence
+from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,12 +21,12 @@ from telegram import (
     InputMediaVideo,
 )
 from telegram.constants import FileSizeLimit
-from telegram.error import BadRequest, NetworkError, RetryAfter
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 
 from app.core.job_store import (
     DeliveryOutcome,
     begin_current_delivery,
-    current_delivery_outcome,
+    current_delivery_outcomes,
     record_current_delivery,
 )
 from app.core.metrics import metrics
@@ -51,6 +51,28 @@ MAX_TELEGRAM_ALBUM_SIZE = 10
 logger = logging.getLogger("app.services.media.delivery")
 
 type MediaSource = str | os.PathLike[str] | BinaryIO | io.BytesIO
+
+
+async def await_telegram_send[T](operation: Awaitable[T]) -> T:
+    try:
+        result = await operation
+    except TelegramError as error:
+        if type(error) is not TelegramError:
+            raise
+        raise NetworkError("Unreadable Telegram response") from error
+    except (
+        AttributeError,
+        LookupError,
+        OSError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        ValueError,
+    ) as error:
+        raise NetworkError("Telegram send could not be confirmed") from error
+    if result is None or isinstance(result, bool):
+        raise NetworkError("Missing Telegram receipt")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,16 +205,13 @@ class TelegramDelivery:
             "thumbnail": thumbnail,
             "file_name": file_name,
         }
+        keys = _durable_item_keys(target, assets, request, operation_key)
         results: dict[str, DeliveredItem] = {}
+        prior_outcomes = await current_delivery_outcomes()
         pending_assets: list[DeliveryAsset] = []
         for asset in assets:
-            item_key = _durable_item_key(
-                target,
-                asset,
-                request=request,
-                operation_key=operation_key,
-            )
-            prior = await current_delivery_outcome(item_key)
+            item_key = keys[asset.item_index]
+            prior = prior_outcomes.get(item_key)
             if prior is DeliveryOutcome.SUCCESS:
                 results[item_key] = DeliveredItem(
                     item=asset.item,
@@ -214,63 +233,26 @@ class TelegramDelivery:
 
         units = _delivery_units(tuple(pending_assets))
         for unit_index, unit in enumerate(units):
-            await begin_current_delivery(
-                tuple(
-                    _durable_item_key(
-                        target,
-                        asset,
-                        request=request,
-                        operation_key=operation_key,
-                    )
-                    for asset in unit
-                )
-            )
+            item_keys = tuple(keys[asset.item_index] for asset in unit)
+            attempt_id = await begin_current_delivery(item_keys)
             group_options = dict(options)
             if unit_index or results:
                 group_options["caption"] = ""
                 group_options["parse_mode"] = None
                 group_options["reply_parameters"] = None
-            delivered: tuple[DeliveredItem, ...]
-            if len(unit) == 1:
-                delivered = (
-                    await self._deliver_one(
-                        unit[0], target, request=request, options=group_options
-                    ),
-                )
-            else:
-                delivered = await self._deliver_group(
-                    unit,
-                    target,
-                    request=request,
-                    options=group_options,
-                )
-            for asset, item in zip(unit, delivered, strict=True):
-                item_key = _durable_item_key(
-                    target,
-                    asset,
-                    request=request,
-                    operation_key=operation_key,
-                )
-                await record_current_delivery(
-                    item_key,
-                    _durable_outcome(item.status),
-                    delivery_id=item.delivery_id,
-                )
-                results[item_key] = item
-        return self._receipt(
-            target,
-            tuple(
-                results[
-                    _durable_item_key(
-                        target,
-                        asset,
-                        request=request,
-                        operation_key=operation_key,
-                    )
-                ]
-                for asset in assets
-            ),
-        )
+            delivered = await self._deliver_unit(
+                unit, target, request=request, options=group_options
+            )
+            batch = dict(zip(item_keys, delivered, strict=True))
+            await record_current_delivery(
+                attempt_id,
+                {
+                    key: (_durable_outcome(item.status), item.delivery_id)
+                    for key, item in batch.items()
+                },
+            )
+            results.update(batch)
+        return self._receipt(target, tuple(results[key] for key in keys.values()))
 
     async def retry_failed(
         self,
@@ -292,67 +274,7 @@ class TelegramDelivery:
             )
         return await self.deliver(retry_assets, target, **kwargs)
 
-    async def _deliver_one(
-        self,
-        asset: DeliveryAsset,
-        target: DeliveryTarget,
-        *,
-        request: MediaRequest | None,
-        options: dict[str, Any],
-    ) -> DeliveredItem:
-        prepared = await self._prepare(asset, request=request)
-        if isinstance(prepared, DeliveredItem):
-            return prepared
-        try:
-            message = await self._send_single(
-                prepared, target, options, request=request
-            )
-        except RetryAfter as error:
-            return self._failure(asset, DeliveryStatus.FAILED, error, "rate_limited")
-        except BadRequest as error:
-            if prepared.cached is not None and _is_invalid_file_id(error):
-                await self._evict(request, asset)
-                upload = await self._prepare(asset, request=request, force_upload=True)
-                if isinstance(upload, DeliveredItem):
-                    return upload
-                try:
-                    message = await self._send_single(
-                        upload, target, options, request=request
-                    )
-                except RetryAfter as retry_error:
-                    return self._failure(
-                        asset, DeliveryStatus.FAILED, retry_error, "rate_limited"
-                    )
-                except BadRequest as retry_error:
-                    return self._failure(
-                        asset, DeliveryStatus.FAILED, retry_error, "telegram_rejected"
-                    )
-                except NetworkError as retry_error:
-                    return self._failure(
-                        asset,
-                        DeliveryStatus.UNCERTAIN,
-                        retry_error,
-                        "unknown_outcome",
-                    )
-                except Exception as retry_error:  # noqa: BLE001
-                    return self._failure(
-                        asset, DeliveryStatus.FAILED, retry_error, "send_failed"
-                    )
-            else:
-                return self._failure(
-                    asset, DeliveryStatus.FAILED, error, "telegram_rejected"
-                )
-        except NetworkError as error:
-            return self._failure(
-                asset, DeliveryStatus.UNCERTAIN, error, "unknown_outcome"
-            )
-        except Exception as error:  # noqa: BLE001
-            return self._failure(asset, DeliveryStatus.FAILED, error, "send_failed")
-        delivered = self._success(asset, message)
-        await self._store(request, delivered)
-        return delivered
-
-    async def _deliver_group(
+    async def _deliver_unit(
         self,
         assets: Sequence[DeliveryAsset],
         target: DeliveryTarget,
@@ -383,8 +305,16 @@ class TelegramDelivery:
                 for asset in assets
             )
 
+        messages: Sequence[Any]
         try:
-            messages = await self._send_group(prepared, target, options)
+            if len(prepared) == 1:
+                messages = (
+                    await self._send_single(
+                        prepared[0], target, options, request=request
+                    ),
+                )
+            else:
+                messages = await self._send_group(prepared, target, options)
         except RetryAfter as error:
             return tuple(
                 self._failure(asset, DeliveryStatus.FAILED, error, "rate_limited")
@@ -399,7 +329,7 @@ class TelegramDelivery:
                 for item in prepared:
                     if item.cached is not None:
                         await self._evict(request, item.asset)
-                return await self._deliver_group(
+                return await self._deliver_unit(
                     assets,
                     target,
                     request=request,
@@ -547,7 +477,7 @@ class TelegramDelivery:
                 )
             if kind is MediaKind.VIDEO:
                 kwargs["supports_streaming"] = True
-            message = await method(**kwargs)
+            message = await await_telegram_send(method(**kwargs))
             if retained_path is not None and self._adopt_gif_source(
                 kind, message, retained_path
             ):
@@ -626,7 +556,7 @@ class TelegramDelivery:
 
         try:
             return state.retain_sent_media_source(_message_media(message, kind), path)
-        except OSError:
+        except Exception:  # noqa: BLE001
             logger.debug("Unable to retain Telegram GIF source")
             return False
 
@@ -648,14 +578,16 @@ class TelegramDelivery:
                         parse_mode=options["parse_mode"] if position == 0 else None,
                     )
                 )
-            result = await self.bot.send_media_group(
-                chat_id=_chat_id(target.destination),
-                media=media,
-                reply_parameters=options["reply_parameters"],
-                read_timeout=self.read_timeout,
-                write_timeout=self.media_write_timeout,
-                connect_timeout=self.connect_timeout,
-                pool_timeout=self.pool_timeout,
+            result = await await_telegram_send(
+                self.bot.send_media_group(
+                    chat_id=_chat_id(target.destination),
+                    media=media,
+                    reply_parameters=options["reply_parameters"],
+                    read_timeout=self.read_timeout,
+                    write_timeout=self.media_write_timeout,
+                    connect_timeout=self.connect_timeout,
+                    pool_timeout=self.pool_timeout,
+                )
             )
         messages = tuple(result)
         for item, message in zip(prepared, messages, strict=False):
@@ -902,23 +834,29 @@ def _send_method(kind: MediaKind) -> tuple[str, str]:
         raise ValueError(f"unsupported Telegram media kind: {kind}") from error
 
 
-def _durable_item_key(
+def _durable_item_keys(
     target: DeliveryTarget,
-    asset: DeliveryAsset,
-    *,
+    assets: Sequence[DeliveryAsset],
     request: MediaRequest | None,
     operation_key: str | None,
-) -> str:
+) -> dict[int | None, str]:
+    destination = target.destination
+    prefix = None
     if request is not None:
-        return (
-            f"{target.destination}:request:{request.cache_key}:{asset.item_index or 0}"
+        prefix = f"{destination}:request:{request.cache_key}"
+    elif operation_key is not None:
+        prefix = f"{destination}:operation:{hashlib.sha256(operation_key.encode()).hexdigest()}"
+    keys = {}
+    for asset in assets:
+        index = asset.item_index
+        if index in keys:
+            raise ValueError("delivery item indexes must be unique")
+        keys[index] = (
+            f"{prefix}:{index}"
+            if prefix is not None
+            else f"{destination}:{index}:{asset.item.media_id}"
         )
-    if operation_key is not None:
-        operation_digest = hashlib.sha256(operation_key.encode()).hexdigest()
-        return (
-            f"{target.destination}:operation:{operation_digest}:{asset.item_index or 0}"
-        )
-    return f"{target.destination}:{asset.item_index or 0}:{asset.item.media_id}"
+    return keys
 
 
 def _durable_outcome(status: DeliveryStatus) -> DeliveryOutcome:

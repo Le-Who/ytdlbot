@@ -1,6 +1,7 @@
 import re
 
 from app.core.texts import Texts
+from app.core.utils import matches_url_host
 
 
 class YtDlpError(Exception):
@@ -51,7 +52,7 @@ def map_ytdlp_error(stderr_output: str, url: str) -> YtDlpError:
         return ExtractionError(Texts.SVC_FORMAT_UNAVAILABLE)
 
     if "badbrowser" in stderr_lower or (
-        "vk.com" in url.lower() and "unsupported url" in stderr_lower
+        "unsupported url" in stderr_lower and matches_url_host(url, "vk.com")
     ):
         return AccessDeniedError(
             "🔐 VK аудио требует авторизации.\n"

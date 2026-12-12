@@ -51,8 +51,15 @@ class FakeRedis:
         return value
 
     async def get(self, key: str) -> bytes | None:
+        return await self.getex(key)
+
+    async def getex(self, key: str, *, ex: int | None = None) -> bytes | None:
         value = self._live(key)
-        return value[0] if value is not None else None
+        if value is None:
+            return None
+        if ex is not None:
+            self.values[key] = (value[0], self.clock() + ex)
+        return value[0]
 
     async def set(
         self,
@@ -73,25 +80,19 @@ class FakeRedis:
         )
         return True
 
-    async def expire(self, key: str, ttl: int) -> bool:
-        value = self._live(key)
-        if value is None:
-            return False
-        self.values[key] = (value[0], self.clock() + ttl)
-        return True
-
     async def delete(self, key: str) -> int:
         if ":lease:" in key:
             raise AssertionError("lease deletion must use compare-and-delete Lua")
         return int(self.values.pop(key, None) is not None)
 
     async def eval(
-        self, script: str, key_count: int, key: str, owner: str, *args: str
+        self, script: str, key_count: int, key: str, owner: str | bytes, *args: str
     ) -> int:
         del key_count
         self.eval_calls += 1
         value = self._live(key)
-        if value is None or value[0].decode() != owner:
+        expected = owner.encode() if isinstance(owner, str) else owner
+        if value is None or value[0] != expected:
             return 0
         if "del" in script:
             self.values.pop(key, None)
@@ -99,6 +100,17 @@ class FakeRedis:
         ttl_ms = int(args[0])
         self.values[key] = (value[0], self.clock() + ttl_ms / 1000)
         return 1
+
+
+class ReplacingRedis(FakeRedis):
+    replacement: bytes | None = None
+
+    async def getex(self, key: str, *, ex: int | None = None) -> bytes | None:
+        payload = await super().getex(key, ex=ex)
+        if self.replacement is not None:
+            await self.set(key, self.replacement, ex=10)
+            self.replacement = None
+        return payload
 
 
 def request(**changes: Any) -> MediaRequest:
@@ -127,10 +139,13 @@ def delivery(file_id: str = "cached-file-id") -> CachedDelivery:
 
 
 @pytest.mark.asyncio
-async def test_public_file_id_reuse_is_bot_scoped_and_sliding_for_thirty_days():
+@pytest.mark.parametrize("use_redis", [False, True])
+async def test_public_file_id_reuse_is_bot_scoped_and_sliding_for_thirty_days(
+    use_redis,
+):
     """Catches per-chat fragmentation, cross-bot reuse, and fixed (non-sliding) TTL."""
     clock = Clock()
-    cache = MediaCache(clock=clock)
+    cache = MediaCache(FakeRedis(clock) if use_redis else None, clock=clock)
     first = request(caller_scope="chat:1")
     equivalent = request(caller_scope="chat:999")
 
@@ -144,6 +159,45 @@ async def test_public_file_id_reuse_is_bot_scoped_and_sliding_for_thirty_days():
 
     clock.advance(30 * DAY + 1)
     assert await cache.get_delivery(equivalent, bot_id="bot-a") is None
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+async def test_cache_read_cannot_refresh_or_remove_a_concurrent_replacement(corrupt):
+    clock = Clock()
+    redis = ReplacingRedis(clock)
+    cache = MediaCache(redis, clock=clock)
+    key = cache.record_key("file-id", request(), bot_id="bot-a")
+    await cache.put_delivery(request(), bot_id="bot-a", delivery=delivery("fresh"))
+    fresh = await redis.get(key)
+    if corrupt:
+        await redis.set(key, b"not-json")
+    else:
+        await cache.put_delivery(request(), bot_id="bot-a", delivery=delivery("old"))
+
+    redis.replacement = fresh
+    assert await cache.get_delivery(request(), bot_id="bot-a") == (
+        None if corrupt else delivery("old")
+    )
+    assert await redis.get(key) == fresh
+    clock.advance(10)
+    assert await redis.get(key) is None
+
+
+async def test_expired_signed_url_read_preserves_replacement():
+    clock = Clock()
+    redis = ReplacingRedis(clock)
+    cache = MediaCache(redis, clock=clock)
+    key = cache.record_key("signed-url", request())
+    fresh = CachedSignedURL("https://example.com/fresh", "cdn", clock() + 10)
+    await cache.put_signed_url(request(), fresh)
+    replacement = await redis.get(key)
+    old = CachedSignedURL("https://example.com/old", "cdn", clock() + 0.5)
+    await cache.put_signed_url(request(), old)
+    clock.advance(0.5)
+
+    redis.replacement = replacement
+    assert await cache.get_signed_url(request()) is None
+    assert await cache.get_signed_url(request()) == fresh
 
 
 @pytest.mark.asyncio
@@ -202,6 +256,79 @@ async def test_invalid_file_id_is_evicted_without_touching_other_record_types():
 
     assert await cache.get_delivery(media_request, bot_id="bot-a") is None
     assert await cache.get_metadata(media_request) == metadata
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"item_index": 1},
+        {"item_index": 0.5},
+        {"file_id": None},
+        {"telegram_type": "unknown"},
+    ],
+)
+async def test_invalid_cached_delivery_cannot_supply_another_album_item(invalid):
+    clock = Clock()
+    redis = FakeRedis(clock)
+    cache = MediaCache(redis=redis, clock=clock)
+    key = cache.record_key("file-id", request(), bot_id="bot-a")
+    payload = {"item_index": 0, "file_id": "other", "telegram_type": "video"}
+    await redis.set(key, json.dumps(payload | invalid))
+
+    assert await cache.get_delivery(request(), bot_id="bot-a") is None
+    assert await redis.get(key) is None
+
+
+async def test_records_must_match_their_metadata_and_variant_keys():
+    clock = Clock()
+    redis = FakeRedis(clock)
+    cache = MediaCache(redis=redis, clock=clock)
+    key = cache.record_key("metadata", request())
+    await redis.set(
+        key,
+        json.dumps(
+            {
+                "platform": "youtube",
+                "media_id": "other",
+                "kind": "video",
+                "album_order": [],
+                "item_count": 1,
+            }
+        ),
+    )
+    assert await cache.get_metadata(request()) is None
+    assert await redis.get(key) is None
+
+    signed = CachedSignedURL(
+        "https://example.com/video", "provider", clock() + 10, variant_id="720"
+    )
+    await cache.put_signed_url(request(), signed)
+    key = cache.record_key("signed-url", request(), variant_id="1080")
+    await redis.set(
+        key,
+        await redis.get(cache.record_key("signed-url", request(), variant_id="720")),
+    )
+    assert await cache.get_signed_url(request(), variant_id="1080") is None
+    assert await redis.get(key) is None
+    assert await cache.get_signed_url(request(), variant_id="720") == signed
+
+
+async def test_memory_capacity_uses_earliest_expiry_after_refresh_and_ties():
+    clock = Clock()
+    cache = MediaCache(clock=clock, max_memory_entries=2, delivery_ttl=10)
+    for bot in ("a", "b"):
+        await cache.put_delivery(request(), bot_id=bot, delivery=delivery(bot))
+    clock.advance(5)
+    assert await cache.get_delivery(request(), bot_id="a") == delivery("a")
+    await cache.put_delivery(request(), bot_id="c", delivery=delivery("c"))
+    assert await cache.get_delivery(request(), bot_id="b") is None
+    clock.advance(5)
+    await cache.put_delivery(request(), bot_id="d", delivery=delivery("d"))
+    assert await cache.get_delivery(request(), bot_id="a") is None
+    assert await cache.get_delivery(request(), bot_id="c") == delivery("c")
+    clock.advance(10)
+    assert await cache.get_delivery(request(), bot_id="d") is None
+    assert await cache.get_delivery(request(), bot_id="c") is None
 
 
 @pytest.mark.asyncio

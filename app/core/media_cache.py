@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
+import heapq
 import json
 import math
 import secrets
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Protocol
+from itertools import count
+from typing import Any, Literal, NamedTuple, Protocol
 from urllib.parse import urlsplit
+
+import msgspec
 
 from app.services.media.models import MediaKind, MediaRequest, request_cache_key
 
@@ -18,6 +21,7 @@ STABLE_METADATA_TTL_SECONDS = 24 * 60 * 60
 SIGNED_URL_TTL_SECONDS = 5 * 60
 TELEGRAM_FILE_ID_TTL_SECONDS = 30 * 24 * 60 * 60
 CACHE_SCHEMA_VERSION = "v1"
+_KEY_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
 
 COMPARE_AND_DELETE_LUA = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -52,11 +56,13 @@ class RedisClient(Protocol):
 
     async def set(self, key: str, value: bytes | str, **kwargs: Any) -> Any: ...
 
-    async def expire(self, key: str, seconds: int) -> Any: ...
+    async def getex(self, key: str, *, ex: int) -> bytes | str | None: ...
 
     async def delete(self, key: str) -> Any: ...
 
-    async def eval(self, script: str, key_count: int, key: str, *args: str) -> Any: ...
+    async def eval(
+        self, script: str, key_count: int, key: str, *args: str | bytes
+    ) -> Any: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,29 +143,70 @@ class CachedDelivery:
     """One Telegram file identifier, scoped to its bot and output item key."""
 
     file_id: str
-    telegram_type: MediaKind | str
+    telegram_type: str
     item_index: int = 0
     file_unique_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.file_id:
             raise ValueError("cached delivery requires a Telegram file_id")
-        if not str(self.telegram_type):
-            raise ValueError("cached delivery requires a Telegram media type")
+        object.__setattr__(self, "telegram_type", MediaKind(self.telegram_type))
         if self.item_index < 0:
             raise ValueError("cached delivery item index must not be negative")
 
 
-@dataclass(slots=True)
-class _MemoryRecord:
-    payload: bytes
+class _Deadline(NamedTuple):
     expires_at: float
+    insertion: int
+    key: str
 
 
-@dataclass(slots=True)
-class _MemoryLease:
-    owner: str
-    expires_at: float
+class _ExpiringMap[T]:
+    def __init__(self, clock: Any, limit: int | None = None) -> None:
+        self._clock = clock
+        self._limit = limit
+        self._sequence = count()
+        self._entries: dict[str, tuple[_Deadline, T]] = {}
+        self._deadlines: list[_Deadline] = []
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, key: str) -> T | None:
+        self._prune(self._clock())
+        entry = self._entries.get(key)
+        return entry[1] if entry is not None else None
+
+    def set(self, key: str, value: T, ttl: float) -> None:
+        now = self._clock()
+        self._prune(now)
+        old = self._entries.get(key)
+        if old is None and len(self._entries) == self._limit:
+            del self._entries[heapq.heappop(self._deadlines).key]
+        insertion = old[0].insertion if old else next(self._sequence)
+        deadline = _Deadline(now + ttl, insertion, key)
+        self._entries[key] = deadline, value
+        heapq.heappush(self._deadlines, deadline)
+        self._compact()
+
+    def delete(self, key: str) -> None:
+        self._entries.pop(key, None)
+        self._compact()
+
+    def _prune(self, now: float) -> None:
+        while self._deadlines:
+            deadline = self._deadlines[0]
+            entry = self._entries.get(deadline.key)
+            if entry is not None and entry[0] is deadline:
+                if deadline.expires_at > now:
+                    break
+                del self._entries[deadline.key]
+            heapq.heappop(self._deadlines)
+
+    def _compact(self) -> None:
+        if len(self._deadlines) > 2 * len(self._entries):
+            self._deadlines = [deadline for deadline, _ in self._entries.values()]
+            heapq.heapify(self._deadlines)
 
 
 class RedisLeaseManager:
@@ -211,9 +258,7 @@ class MemoryLeaseManager:
     """Process-local lease fallback with the same owner and expiry rules."""
 
     def __init__(self, *, clock: Any = time.time) -> None:
-        self._clock = clock
-        self._leases: dict[str, _MemoryLease] = {}
-        self._lock = asyncio.Lock()
+        self._leases = _ExpiringMap[str](clock)
 
     @property
     def entry_count(self) -> int:
@@ -221,42 +266,24 @@ class MemoryLeaseManager:
 
     async def acquire(self, key: str, *, ttl: float) -> str | None:
         _positive_ttl(ttl)
-        async with self._lock:
-            now = self._clock()
-            self._prune_expired(now)
-            current = self._leases.get(key)
-            if current is not None:
-                return None
-            owner = secrets.token_urlsafe(24)
-            self._leases[key] = _MemoryLease(owner, now + ttl)
-            return owner
+        if self._leases.get(key) is not None:
+            return None
+        owner = secrets.token_urlsafe(24)
+        self._leases.set(key, owner, ttl)
+        return owner
 
     async def renew(self, key: str, owner: str, *, ttl: float) -> bool:
         _positive_ttl(ttl)
-        async with self._lock:
-            now = self._clock()
-            self._prune_expired(now)
-            current = self._leases.get(key)
-            if current is None or current.owner != owner:
-                return False
-            current.expires_at = now + ttl
-            return True
+        if not owner or self._leases.get(key) != owner:
+            return False
+        self._leases.set(key, owner, ttl)
+        return True
 
     async def release(self, key: str, owner: str) -> bool:
-        async with self._lock:
-            self._prune_expired(self._clock())
-            current = self._leases.get(key)
-            if current is None or current.owner != owner:
-                return False
-            self._leases.pop(key, None)
-            return True
-
-    def _prune_expired(self, now: float) -> None:
-        expired = [
-            key for key, lease in self._leases.items() if lease.expires_at <= now
-        ]
-        for key in expired:
-            self._leases.pop(key, None)
+        if not owner or self._leases.get(key) != owner:
+            return False
+        self._leases.delete(key)
+        return True
 
 
 class MediaCache:
@@ -286,10 +313,8 @@ class MediaCache:
         self._metadata_ttl = metadata_ttl
         self._signed_url_ttl = signed_url_ttl
         self._delivery_ttl = delivery_ttl
-        self._max_memory_entries = max_memory_entries
         self._clock = clock
-        self._memory: dict[str, _MemoryRecord] = {}
-        self._memory_lock = asyncio.Lock()
+        self._memory = _ExpiringMap[bytes](clock, max_memory_entries)
         self._leases: RedisLeaseManager | MemoryLeaseManager
         if redis is None:
             self._leases = MemoryLeaseManager(clock=clock)
@@ -317,32 +342,17 @@ class MediaCache:
             "item": item_index if record_type == "file-id" else None,
             "variant": variant_id if record_type == "signed-url" else None,
         }
-        digest = hashlib.sha256(
-            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
+        digest = hashlib.sha256(_KEY_JSON.encode(identity).encode()).hexdigest()
         return f"{self._prefix}:{CACHE_SCHEMA_VERSION}:{record_type}:{digest}"
 
     async def get_metadata(self, request: MediaRequest) -> StableMediaMetadata | None:
-        payload = await self._get(self.record_key("metadata", request))
-        if payload is None:
-            return None
-        try:
-            data = _json_object(payload)
-            return StableMediaMetadata(
-                platform=str(data["platform"]),
-                media_id=str(data["media_id"]),
-                kind=MediaKind(str(data["kind"])),
-                title=_optional_string(data.get("title")),
-                duration_seconds=_optional_float(data.get("duration_seconds")),
-                width=_optional_int(data.get("width")),
-                height=_optional_int(data.get("height")),
-                item_count=int(data["item_count"]),
-                album_order=tuple(int(value) for value in data["album_order"]),
-                provider=_optional_string(data.get("provider")),
-            )
-        except (KeyError, TypeError, ValueError):
-            await self._delete(self.record_key("metadata", request))
-            return None
+        return await self._read(
+            self.record_key("metadata", request),
+            StableMediaMetadata,
+            required=("item_count", "album_order"),
+            platform=request.platform,
+            media_id=request.media_id,
+        )
 
     async def put_metadata(
         self, request: MediaRequest, metadata: StableMediaMetadata
@@ -352,21 +362,9 @@ class MediaCache:
             or metadata.media_id != request.media_id
         ):
             raise ValueError("metadata identity does not match the media request")
-        payload = {
-            "platform": metadata.platform,
-            "media_id": metadata.media_id,
-            "kind": metadata.kind.value,
-            "title": metadata.title,
-            "duration_seconds": metadata.duration_seconds,
-            "width": metadata.width,
-            "height": metadata.height,
-            "item_count": metadata.item_count,
-            "album_order": metadata.album_order,
-            "provider": metadata.provider,
-        }
         await self._set(
             self.record_key("metadata", request),
-            _json_bytes(payload),
+            msgspec.json.encode(metadata),
             self._metadata_ttl,
         )
 
@@ -374,27 +372,9 @@ class MediaCache:
         self, request: MediaRequest, *, variant_id: str = "default"
     ) -> CachedSignedURL | None:
         key = self.record_key("signed-url", request, variant_id=variant_id)
-        payload = await self._get(key)
-        if payload is None:
-            return None
-        try:
-            data = _json_object(payload)
-            record = CachedSignedURL(
-                url=str(data["url"]),
-                provider=str(data["provider"]),
-                expires_at=float(data["expires_at"]),
-                variant_id=str(data["variant_id"]),
-                headers=tuple(
-                    (str(name), str(value)) for name, value in data["headers"]
-                ),
-            )
-        except (KeyError, TypeError, ValueError):
-            await self._delete(key)
-            return None
-        if record.expires_at <= self._clock():
-            await self._delete(key)
-            return None
-        return record
+        return await self._read(
+            key, CachedSignedURL, required=("headers",), variant_id=variant_id
+        )
 
     async def put_signed_url(
         self, request: MediaRequest, signed_url: CachedSignedURL
@@ -406,16 +386,9 @@ class MediaCache:
             )
             return
         ttl = max(1, min(self._signed_url_ttl, math.ceil(remaining)))
-        payload = {
-            "url": signed_url.url,
-            "provider": signed_url.provider,
-            "expires_at": signed_url.expires_at,
-            "variant_id": signed_url.variant_id,
-            "headers": signed_url.headers,
-        }
         await self._set(
             self.record_key("signed-url", request, variant_id=signed_url.variant_id),
-            _json_bytes(payload),
+            msgspec.json.encode(signed_url),
             ttl,
         )
 
@@ -427,25 +400,9 @@ class MediaCache:
         item_index: int = 0,
     ) -> CachedDelivery | None:
         key = self.record_key("file-id", request, bot_id=bot_id, item_index=item_index)
-        payload = await self._get(key, touch_ttl=self._delivery_ttl)
-        if payload is None:
-            return None
-        try:
-            data = _json_object(payload)
-            raw_type = str(data["telegram_type"])
-            try:
-                telegram_type: MediaKind | str = MediaKind(raw_type)
-            except ValueError:
-                telegram_type = raw_type
-            return CachedDelivery(
-                file_id=str(data["file_id"]),
-                telegram_type=telegram_type,
-                item_index=int(data["item_index"]),
-                file_unique_id=_optional_string(data.get("file_unique_id")),
-            )
-        except (KeyError, TypeError, ValueError):
-            await self._delete(key)
-            return None
+        return await self._read(
+            key, CachedDelivery, touch_ttl=self._delivery_ttl, item_index=item_index
+        )
 
     async def put_delivery(
         self,
@@ -454,12 +411,6 @@ class MediaCache:
         bot_id: str,
         delivery: CachedDelivery,
     ) -> None:
-        payload = {
-            "file_id": delivery.file_id,
-            "telegram_type": str(delivery.telegram_type),
-            "item_index": delivery.item_index,
-            "file_unique_id": delivery.file_unique_id,
-        }
         await self._set(
             self.record_key(
                 "file-id",
@@ -467,7 +418,7 @@ class MediaCache:
                 bot_id=bot_id,
                 item_index=delivery.item_index,
             ),
-            _json_bytes(payload),
+            msgspec.json.encode(delivery),
             self._delivery_ttl,
         )
 
@@ -491,85 +442,69 @@ class MediaCache:
     async def release_lease(self, key: str, owner: str) -> bool:
         return await self._leases.release(key, owner)
 
+    async def _read[T](
+        self,
+        key: str,
+        record_type: type[T],
+        *,
+        touch_ttl: int | None = None,
+        required: tuple[str, ...] = (),
+        **identity: str | int,
+    ) -> T | None:
+        payload = await self._get(key, touch_ttl=touch_ttl)
+        if payload is None:
+            return None
+        try:
+            data = msgspec.json.decode(payload)
+            if (
+                isinstance(data, dict)
+                and identity.items() <= data.items()
+                and all(field in data for field in required)
+            ):
+                record = msgspec.convert(data, type=record_type)
+                if (
+                    not isinstance(record, CachedSignedURL)
+                    or record.expires_at > self._clock()
+                ):
+                    return record
+        except ValueError:
+            pass
+        if self._redis is None:
+            self._memory.delete(key)
+        else:
+            await self._redis.eval(COMPARE_AND_DELETE_LUA, 1, key, payload)
+        return None
+
     async def _get(self, key: str, *, touch_ttl: int | None = None) -> bytes | None:
         if self._redis is not None:
-            raw = await self._redis.get(key)
-            if raw is None:
-                return None
-            if touch_ttl is not None and not await self._redis.expire(key, touch_ttl):
-                return None
-            return raw.encode() if isinstance(raw, str) else bytes(raw)
-        async with self._memory_lock:
-            record = self._memory.get(key)
-            if record is None:
-                return None
-            if record.expires_at <= self._clock():
-                self._memory.pop(key, None)
-                return None
-            if touch_ttl is not None:
-                record.expires_at = self._clock() + touch_ttl
-            return record.payload
+            raw = (
+                await self._redis.get(key)
+                if touch_ttl is None
+                else await self._redis.getex(key, ex=touch_ttl)
+            )
+            return raw.encode() if isinstance(raw, str) else raw
+        payload = self._memory.get(key)
+        if payload is not None and touch_ttl is not None:
+            self._memory.set(key, payload, touch_ttl)
+        return payload
 
     async def _set(self, key: str, payload: bytes, ttl: int) -> None:
         if self._redis is not None:
             await self._redis.set(key, payload, ex=ttl)
             return
-        async with self._memory_lock:
-            self._prune_memory()
-            if (
-                key not in self._memory
-                and len(self._memory) >= self._max_memory_entries
-            ):
-                oldest = min(
-                    self._memory,
-                    key=lambda entry_key: self._memory[entry_key].expires_at,
-                )
-                self._memory.pop(oldest, None)
-            self._memory[key] = _MemoryRecord(payload, self._clock() + ttl)
+        self._memory.set(key, payload, ttl)
 
     async def _delete(self, key: str) -> None:
         if self._redis is not None:
             await self._redis.delete(key)
             return
-        async with self._memory_lock:
-            self._memory.pop(key, None)
-
-    def _prune_memory(self) -> None:
-        now = self._clock()
-        expired = [
-            key for key, record in self._memory.items() if record.expires_at <= now
-        ]
-        for key in expired:
-            self._memory.pop(key, None)
+        self._memory.delete(key)
 
 
 def _cache_scope_request(request: MediaRequest) -> MediaRequest:
-    if request.auth_scope == "public":
+    if request.auth_scope == "public" and request.caller_scope != "public":
         return replace(request, caller_scope="public")
     return request
-
-
-def _json_bytes(value: dict[str, Any]) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-
-
-def _json_object(payload: bytes) -> dict[str, Any]:
-    decoded = json.loads(payload)
-    if not isinstance(decoded, dict):
-        raise TypeError("cache record is not an object")
-    return decoded
-
-
-def _optional_string(value: Any) -> str | None:
-    return None if value is None else str(value)
-
-
-def _optional_float(value: Any) -> float | None:
-    return None if value is None else float(value)
-
-
-def _optional_int(value: Any) -> int | None:
-    return None if value is None else int(value)
 
 
 def _positive_ttl(ttl: float) -> None:

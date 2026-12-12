@@ -3,27 +3,24 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Hashable
+from collections.abc import AsyncIterator, Awaitable, Callable, Hashable
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from app.core.asyncio_utils import await_owned
 
 
-@dataclass(slots=True)
-class _FactoryMarker:
-    group_id: int
-    key: Hashable
-    active: bool = True
-
-
-@dataclass(eq=False, frozen=True, slots=True)
+@dataclass(eq=False, slots=True)
 class _FactoryOwner:
     """Opaque process owner for one shared factory, independent of subscribers."""
 
     group_id: int
     key: Hashable
+    active: bool = True
 
 
-_ACTIVE_FACTORIES: ContextVar[tuple[_FactoryMarker, ...]] = ContextVar(
+_ACTIVE_FACTORIES: ContextVar[tuple[_FactoryOwner, ...]] = ContextVar(
     "singleflight_active_factories", default=()
 )
 
@@ -31,7 +28,20 @@ _ACTIVE_FACTORIES: ContextVar[tuple[_FactoryMarker, ...]] = ContextVar(
 @dataclass(slots=True)
 class _Flight[T]:
     task: asyncio.Task[T]
+    release: Callable[[T], Awaitable[None]] | None
     subscribers: int = 0
+    retired: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def close(self) -> None:
+        if not self.task.done():
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        if (
+            not self.task.cancelled()
+            and self.task.exception() is None
+            and self.release is not None
+        ):
+            await self.release(self.task.result())
 
 
 class SingleFlightReentryError(RuntimeError):
@@ -43,7 +53,6 @@ class SingleFlightGroup[K: Hashable, T]:
 
     def __init__(self) -> None:
         self._flights: dict[K, _Flight[T]] = {}
-        self._lock = asyncio.Lock()
 
     @property
     def inflight_count(self) -> int:
@@ -54,77 +63,62 @@ class SingleFlightGroup[K: Hashable, T]:
         return sum(flight.subscribers for flight in self._flights.values())
 
     async def do(self, key: K, work: Callable[[], Awaitable[T]]) -> T:
-        inherited = _ACTIVE_FACTORIES.get()
-        active = tuple(marker for marker in inherited if marker.active)
-        if len(active) != len(inherited):
-            _ACTIVE_FACTORIES.set(active)
-        if any(marker.group_id == id(self) and marker.key == key for marker in active):
+        async with self.subscribe(key, work) as result:
+            return await result
+
+    @asynccontextmanager
+    async def subscribe(
+        self,
+        key: K,
+        work: Callable[[], Awaitable[T]],
+        *,
+        release: Callable[[T], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[asyncio.Future[T]]:
+        """Hold one shielded result per event loop key through the last subscriber.
+
+        The first caller supplies both work and release. A zero subscriber count
+        means cleanup owns the key until the old factory and its result settle.
+        """
+        if any(
+            owner.active and owner.group_id == id(self) and owner.key == key
+            for owner in _ACTIVE_FACTORIES.get()
+        ):
             raise SingleFlightReentryError(
                 "reentrant singleflight call for the active group and key"
             )
-        async with self._lock:
-            flight = self._flights.get(key)
-            if flight is None:
-                marker = _FactoryMarker(id(self), key)
-                owner = _FactoryOwner(id(self), key)
-                flight = _Flight(asyncio.create_task(_invoke(work, marker, owner)))
-                self._flights[key] = flight
-            elif flight.task is asyncio.current_task():
-                raise SingleFlightReentryError(
-                    "reentrant singleflight call for the active group and key"
-                )
-            flight.subscribers += 1
-
+        while (flight := self._flights.get(key)) is not None and not flight.subscribers:
+            await flight.retired.wait()
+        if flight is None:
+            flight = _Flight(asyncio.create_task(self._invoke(key, work)), release)
+            self._flights[key] = flight
+        elif flight.task is asyncio.current_task():
+            raise SingleFlightReentryError(
+                "reentrant singleflight call for the active group and key"
+            )
+        flight.subscribers += 1
         try:
-            return await asyncio.shield(flight.task)
+            yield asyncio.shield(flight.task)
         finally:
-            await self._unsubscribe_uninterruptibly(key, flight)
-
-    async def _unsubscribe_uninterruptibly(self, key: K, flight: _Flight[T]) -> None:
-        cleanup = asyncio.create_task(self._unsubscribe(key, flight))
-        cancellation: asyncio.CancelledError | None = None
-        while not cleanup.done():
-            try:
-                await asyncio.shield(cleanup)
-            except asyncio.CancelledError as error:
-                cancellation = error
-        if cancellation is not None:
-            if not cleanup.cancelled():
-                cleanup.exception()
-            raise cancellation
-        await cleanup
-
-    async def _unsubscribe(self, key: K, flight: _Flight[T]) -> None:
-        cleanup: asyncio.Task[T] | None = None
-        async with self._lock:
-            current = self._flights.get(key)
-            if current is not flight:
-                return
             flight.subscribers -= 1
             if flight.subscribers == 0:
-                self._flights.pop(key, None)
-                if not flight.task.done():
-                    flight.task.cancel()
-                    cleanup = flight.task
-                else:
-                    if not flight.task.cancelled():
+                try:
+                    if not flight.task.done() or flight.release is not None:
+                        await await_owned(self._invoke(key, flight.close))
+                    elif not flight.task.cancelled():
                         flight.task.exception()
-        if cleanup is not None:
-            await asyncio.gather(cleanup, return_exceptions=True)
+                finally:
+                    del self._flights[key]
+                    flight.retired.set()
 
+    async def _invoke[U](self, key: K, work: Callable[[], Awaitable[U]]) -> U:
+        from app.core.process import process_owner_scope
 
-async def _invoke[T](
-    work: Callable[[], Awaitable[T]],
-    marker: _FactoryMarker,
-    owner: _FactoryOwner,
-) -> T:
-    from app.core.process import process_owner_scope
-
-    inherited = tuple(item for item in _ACTIVE_FACTORIES.get() if item.active)
-    token = _ACTIVE_FACTORIES.set((*inherited, marker))
-    try:
-        with process_owner_scope(owner):
-            return await work()
-    finally:
-        marker.active = False
-        _ACTIVE_FACTORIES.reset(token)
+        owner = _FactoryOwner(id(self), key)
+        inherited = tuple(item for item in _ACTIVE_FACTORIES.get() if item.active)
+        token = _ACTIVE_FACTORIES.set((*inherited, owner))
+        try:
+            with process_owner_scope(owner):
+                return await work()
+        finally:
+            owner.active = False
+            _ACTIVE_FACTORIES.reset(token)

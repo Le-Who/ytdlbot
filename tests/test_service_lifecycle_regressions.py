@@ -173,6 +173,9 @@ async def test_cloud_orchestrator_rejects_uninspectable_video_before_send(
     split = AsyncMock(return_value=None)
     failed_job = Mock()
     update = AsyncMock()
+    monkeypatch.setattr(
+        mock_state, "file_cache", {"token": str(video), "other": "kept"}
+    )
     monkeypatch.setattr(mock_state, "media_pipeline", None)
     monkeypatch.setattr(mock_state, "download_queue", queue)
     monkeypatch.setattr(orchestrator.config, "TELEGRAM_LOCAL_ENDPOINT", "")
@@ -204,6 +207,7 @@ async def test_cloud_orchestrator_rejects_uninspectable_video_before_send(
     split.assert_not_awaited()
     failed_job.assert_called_once()
     assert isinstance(failed_job.call_args.args[0], OSError)
+    assert mock_state.file_cache == {"other": "kept"}
     update.assert_awaited_with(Texts.GENERIC_ERROR_SHORT, "back")
     queue.release.assert_called_once()
     assert not video.exists()

@@ -20,6 +20,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -28,7 +29,8 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession, Response
 
-from app.core.asyncio_utils import await_owned
+from app.constants import CHUNK_SIZE
+from app.core.asyncio_utils import BufferedDiskWriter, await_owned
 from app.core.metrics import metrics
 from app.core.process import run_subprocess
 from app.core.resource_budget import DiskBudget, DiskReservation
@@ -246,6 +248,15 @@ class CurlStreamingClient:
         return _CurlResponse(response, session)
 
 
+async def _release_files(reservation: DiskReservation, *paths: Path) -> None:
+    try:
+        with ExitStack() as cleanup:
+            for path in dict.fromkeys(paths):
+                cleanup.callback(path.unlink, missing_ok=True)
+    finally:
+        await reservation.release()
+
+
 @dataclass(slots=True)
 class MaterializedItem:
     paths: tuple[Path, ...]
@@ -257,11 +268,9 @@ class MaterializedItem:
     transform_seconds: float = field(default=0.0, repr=False)
 
     async def release(self, *, delete: bool = False) -> None:
-        try:
-            if delete:
-                for path in self.paths:
-                    path.unlink(missing_ok=True)
-        finally:
+        if delete:
+            await _release_files(self._reservation, *self.paths)
+        else:
             await self._reservation.release()
 
     def renew_lease(self) -> None:
@@ -282,7 +291,7 @@ class _RangeResponse:
         self,
         response: StreamingResponse,
         *,
-        range_size: int,
+        range_size: int | None,
         open_range: Callable[[int, int], Awaitable[StreamingResponse]],
         close_response: Callable[[StreamingResponse], Awaitable[None]],
     ) -> None:
@@ -295,14 +304,13 @@ class _RangeResponse:
         self._total: int | None = None
         self._etag = _header(response.headers, "etag")
         self._modified = _header(response.headers, "last-modified")
-        if response.status_code == 206:
-            _, _, self._total = self._range(response, 0)
-            self.headers = {
-                key: value
-                for key, value in response.headers.items()
-                if key.lower() != "content-length"
-            }
-            self.headers = {**self.headers, "Content-Length": str(self._total)}
+        _, _, self._total = self._range(response, 0)
+        self.headers = {
+            key: value
+            for key, value in response.headers.items()
+            if key.lower() != "content-length"
+        }
+        self.headers = {**self.headers, "Content-Length": str(self._total)}
 
     def _range(
         self, response: StreamingResponse, expected: int
@@ -319,25 +327,21 @@ class _RangeResponse:
             )
         ):
             raise DownloadFailed("media range validator changed")
-        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", value)
+        match = re.fullmatch(r"bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20})", value)
         if response.status_code != 206 or match is None:
             raise DownloadFailed("media range response is invalid")
         start, end, total = map(int, match.groups())
         if (
             start != expected
             or not start <= end < total
-            or end - start + 1 > self._range_size
+            or (self._range_size is None and end + 1 != total)
+            or (self._range_size is not None and end - start + 1 > self._range_size)
             or (self._total is not None and total != self._total)
         ):
             raise DownloadFailed("media range identity changed")
         return start, end, total
 
     async def iter_bytes(self, chunk_size: int) -> AsyncIterator[bytes]:
-        if self.status_code != 206:
-            assert self._active is not None
-            async for chunk in self._active.iter_bytes(chunk_size):
-                yield chunk
-            return
         offset = 0
         while self._active is not None:
             start, end, total = self._range(self._active, offset)
@@ -353,6 +357,7 @@ class _RangeResponse:
             offset = end + 1
             if offset >= total:
                 return
+            assert self._range_size is not None
             self._active = await self._open(
                 offset, min(total - 1, offset + self._range_size - 1)
             )
@@ -701,6 +706,10 @@ class MediaTransport:
         if deadline is not None:
             deadlines.append(deadline)
         materialization_deadline = min(deadlines)
+        adopted = self.output_dir / (
+            f"media_{uuid.uuid4().hex}{_candidate_extension(candidate)}"
+        )
+        staging = adopted.with_suffix(f"{adopted.suffix}.part")
         reserve_timeout = self._remaining(materialization_deadline)
         try:
             reservation = await asyncio.wait_for(
@@ -710,10 +719,6 @@ class MediaTransport:
         except TimeoutError as error:
             raise TransferTimeout("disk reservation timed out") from error
 
-        adopted = self.output_dir / (
-            f"media_{uuid.uuid4().hex}{_candidate_extension(candidate)}"
-        )
-        staging = adopted.with_suffix(f"{adopted.suffix}.part")
         completed: tuple[Path, ...] = ()
         succeeded = False
         try:
@@ -759,11 +764,7 @@ class MediaTransport:
             raise DownloadFailed("local artifact adoption failed") from error
         finally:
             if not succeeded:
-                adopted.unlink(missing_ok=True)
-                staging.unlink(missing_ok=True)
-                for item in completed:
-                    item.unlink(missing_ok=True)
-                await reservation.release()
+                await _release_files(reservation, adopted, staging, *completed)
 
     async def _copy_local_file(
         self, source: Path, destination: Path, deadline: float
@@ -923,9 +924,7 @@ class MediaTransport:
                         else "failed"
                     ),
                 )
-            for path in set(completed).union(final_paths):
-                path.unlink(missing_ok=True)
-            await reservation.release()
+            await _release_files(reservation, *completed, *final_paths)
             raise
 
     async def _finalize_candidate(
@@ -1019,11 +1018,7 @@ class MediaTransport:
         command = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
         for path in inputs:
             command.extend(("-i", str(path)))
-        command.extend(
-            _animation_clip_arguments(request)
-            if mode == "mute-mp4"
-            else _clip_arguments(request)
-        )
+        command.extend(_clip_arguments(request, animation=mode == "mute-mp4"))
         if mode == "extract-mp3":
             command.extend(("-vn", "-c:a", "libmp3lame", "-f", "mp3"))
         elif mode == "mute-mp4":
@@ -1061,28 +1056,15 @@ class MediaTransport:
                     self._check_actual_size(partial_path.stat().st_size)
                 if task in done:
                     return task.result()
-        except asyncio.CancelledError:
-            await self._cancel_process_task(task)
-            raise
-        except Exception:
-            await self._cancel_process_task(task)
+        except BaseException:
+            task.cancel()
+            await await_owned(self._settle_cleanup(task, cancel_pending=False))
             raise
         finally:
             metrics.transform_workload_duration_seconds.inc(
                 max(0.0, self.clock() - transform_started),
                 operation="transport",
             )
-
-    async def _cancel_process_task(self, task: asyncio.Future[int]) -> None:
-        if task.done():
-            await asyncio.gather(task, return_exceptions=True)
-            return
-        task.cancel()
-        _, pending = await asyncio.wait({task}, timeout=self.cleanup_timeout)
-        if pending:
-            self._detach_cleanup_task(task)
-            return
-        await asyncio.gather(task, return_exceptions=True)
 
     async def _stream_source(
         self,
@@ -1104,6 +1086,10 @@ class MediaTransport:
             }
             headers["Accept-Encoding"] = "identity"
             headers["Range"] = f"bytes=0-{source.http_chunk_size - 1}"
+        extension = _extension(source)
+        final_path = self.output_dir / f"media_{uuid.uuid4().hex}{extension}"
+        partial_path = final_path.with_suffix(f"{final_path.suffix}.part")
+        reservation.bind(partial_path)
         opened = await self._request(
             "GET",
             source.url,
@@ -1112,14 +1098,10 @@ class MediaTransport:
             proxy_key=source.proxy_key,
         )
         response = opened.response
-        extension = _extension(source)
-        final_path = self.output_dir / f"media_{uuid.uuid4().hex}{extension}"
-        partial_path = final_path.with_suffix(f"{final_path.suffix}.part")
         written = 0
         try:
             try:
-                reservation.bind(partial_path)
-                if source.http_chunk_size is not None:
+                if response.status_code == 206:
                     validator = _header(response.headers, "etag")
                     if not validator or validator.startswith("W/"):
                         validator = _header(response.headers, "last-modified")
@@ -1161,63 +1143,58 @@ class MediaTransport:
                 iterator = response.iter_bytes(self.chunk_size)
                 output = partial_path.open("wb")
                 try:
+                    writer = BufferedDiskWriter(
+                        output, min(CHUNK_SIZE, self.chunk_size)
+                    )
                     first = True
                     signature = bytearray()
-                    while True:
-                        remaining = self._remaining(deadline)
-                        timeout = min(
-                            (
-                                max(
-                                    0,
-                                    self._first_byte_budget(source.proxy_key)
-                                    - (self.clock() - opened.started_at),
+                    async with asyncio.timeout(self._remaining(deadline)):
+                        while True:
+                            remaining = self._remaining(deadline)
+                            timeout = min(
+                                (
+                                    max(
+                                        0,
+                                        self._first_byte_budget(source.proxy_key)
+                                        - (self.clock() - opened.started_at),
+                                    )
+                                    if first
+                                    else self.stall_timeout
+                                ),
+                                remaining,
+                            )
+                            try:
+                                chunk = await asyncio.wait_for(
+                                    anext(iterator), timeout=timeout
                                 )
-                                if first
-                                else self.stall_timeout
-                            ),
-                            remaining,
-                        )
-                        try:
-                            chunk = await asyncio.wait_for(
-                                anext(iterator), timeout=timeout
-                            )
-                        except StopAsyncIteration:
-                            break
-                        except TimeoutError as error:
-                            phase = "first byte" if first else "stream progress"
-                            raise TransferTimeout(f"media {phase} timed out") from error
-                        if not chunk:
-                            continue
-                        if first:
-                            metrics.pipeline_duration.observe(
-                                max(0.0, self.clock() - opened.started_at),
-                                phase="first_byte",
-                            )
-                            first = False
-                        written += len(chunk)
-                        self._check_actual_size(already_written + written)
-                        reserve_timeout = self._remaining(deadline)
-                        try:
-                            await asyncio.wait_for(
-                                reservation.ensure(already_written + written),
-                                timeout=reserve_timeout,
-                            )
-                        except TimeoutError as error:
-                            raise TransferTimeout(
-                                "disk reservation timed out"
-                            ) from error
-                        if len(signature) < self.probe_bytes:
-                            signature.extend(chunk[: self.probe_bytes - len(signature)])
-                        write_timeout = self._remaining(deadline)
-                        try:
-                            await asyncio.wait_for(
-                                await_owned(asyncio.to_thread(output.write, chunk)),
-                                timeout=write_timeout,
-                            )
-                        except TimeoutError as error:
-                            raise TransferTimeout("media write timed out") from error
+                            except StopAsyncIteration:
+                                break
+                            except TimeoutError as error:
+                                phase = "first byte" if first else "stream progress"
+                                raise TransferTimeout(
+                                    f"media {phase} timed out"
+                                ) from error
+                            if not chunk:
+                                continue
+                            if first:
+                                metrics.pipeline_duration.observe(
+                                    max(0.0, self.clock() - opened.started_at),
+                                    phase="first_byte",
+                                )
+                                first = False
+                            written += len(chunk)
+                            self._check_actual_size(already_written + written)
+                            await reservation.ensure(already_written + written)
+                            if len(signature) < self.probe_bytes:
+                                signature.extend(
+                                    chunk[: self.probe_bytes - len(signature)]
+                                )
+                            await writer.write(chunk)
+                        await writer.flush()
+                except TimeoutError as error:
+                    raise TransferTimeout("media write timed out") from error
                 finally:
-                    output.close()
+                    await await_owned(asyncio.to_thread(output.close))
                 if written == 0:
                     raise DownloadFailed("media response was empty")
                 encoding = _header(response.headers, "content-encoding")
@@ -1411,10 +1388,12 @@ class MediaTransport:
                 asyncio.shield(close_task), timeout=self.cleanup_timeout
             )
         except asyncio.CancelledError:
-            await self._finish_response_cleanup(close_task, allow_grace=True)
+            await await_owned(self._settle_cleanup(close_task, cancel_pending=True))
             raise
         except TimeoutError as error:
-            await self._finish_response_cleanup(close_task, allow_grace=False)
+            if not close_task.done():
+                close_task.cancel()
+            self._detach_cleanup_task(close_task)
             if cancellation_pending:
                 raise asyncio.CancelledError from error
             raise TransferTimeout("media response cleanup timed out") from error
@@ -1423,14 +1402,14 @@ class MediaTransport:
                 raise asyncio.CancelledError from error
             raise DownloadFailed("media response cleanup failed") from error
 
-    async def _finish_response_cleanup(
-        self, task: asyncio.Task[None], *, allow_grace: bool
+    async def _settle_cleanup(
+        self, task: asyncio.Future[Any], *, cancel_pending: bool
     ) -> None:
-        pending: set[asyncio.Task[None]] = {task} if not task.done() else set()
-        if allow_grace and pending:
-            _, pending = await asyncio.wait(pending, timeout=self.cleanup_timeout)
-        if pending:
-            task.cancel()
+        if not task.done():
+            await asyncio.wait({task}, timeout=self.cleanup_timeout)
+        if not task.done():
+            if cancel_pending:
+                task.cancel()
             self._detach_cleanup_task(task)
             return
         await asyncio.gather(task, return_exceptions=True)
@@ -1593,33 +1572,17 @@ def _ffmpeg_format(extension: str) -> str:
     }.get(extension, extension.lstrip("."))
 
 
-def _clip_arguments(request: MediaRequest) -> list[str]:
-    start = request.clip.start_seconds
+def _clip_arguments(request: MediaRequest, *, animation: bool) -> list[str]:
+    start = request.clip.start_seconds or 0
     end = request.clip.end_seconds
-    arguments: list[str] = []
-    if start is not None and start > 0:
-        arguments.extend(("-ss", _format_seconds(start)))
-    if end is not None:
-        duration = end - (start or 0)
+    arguments = ["-ss", _format_seconds(start)] if start > 0 else []
+    if end is not None or animation:
+        duration = end - start if end is not None else 60
         if duration <= 0:
             raise DownloadFailed("clip interval produced no media")
+        if animation:
+            duration = min(duration, 60)
         arguments.extend(("-t", _format_seconds(duration)))
-    return arguments
-
-
-def _animation_clip_arguments(request: MediaRequest) -> list[str]:
-    """Telegram animations are silent MP4 files capped at sixty seconds."""
-    start = request.clip.start_seconds
-    end = request.clip.end_seconds
-    arguments: list[str] = []
-    if start is not None and start > 0:
-        arguments.extend(("-ss", _format_seconds(start)))
-    duration = 60.0
-    if end is not None:
-        duration = min(duration, end - (start or 0))
-    if duration <= 0:
-        raise DownloadFailed("clip interval produced no media")
-    arguments.extend(("-t", _format_seconds(duration)))
     return arguments
 
 

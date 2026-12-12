@@ -376,18 +376,13 @@ def _parse_time(value: str | None) -> float | None:
     return int(seconds) if seconds.is_integer() else seconds
 
 
+_NUMBER = r"(\d+(?:\.\d*)?|\.\d+)"
+_CLOCK = re.compile(rf"(?:{_NUMBER}h)?(?:{_NUMBER}m)?(?:{_NUMBER}s)?")
+
+
 def _parse_clock_time(value: str) -> float:
-    units = {"h": 3600, "m": 60, "s": 1}
-    total = 0.0
-    number = ""
-    for character in value.lower():
-        if character.isdigit() or character == ".":
-            number += character
-            continue
-        if character not in units or not number:
-            raise UnsupportedMediaUrlError("invalid clip time")
-        total += float(number) * units[character]
-        number = ""
-    if number or not total:
+    match = _CLOCK.fullmatch(value.lower())
+    if not match or not value:
         raise UnsupportedMediaUrlError("invalid clip time")
-    return total
+    hours, minutes, seconds = map(float, match.groups("0"))
+    return hours * 3600 + minutes * 60 + seconds

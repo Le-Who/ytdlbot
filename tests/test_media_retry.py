@@ -674,11 +674,11 @@ async def test_manual_retry_retires_failed_jobs_before_worker_restart(
 
     class DurablePipeline(Pipeline):
         async def deliver(self, request, target, **options):
-            await begin_current_delivery(("media",))
-            await record_current_delivery(
-                "media",
-                DeliveryOutcome.FAILED if self.failures else DeliveryOutcome.SUCCESS,
+            attempt = await begin_current_delivery(("media",))
+            outcome = (
+                DeliveryOutcome.FAILED if self.failures else DeliveryOutcome.SUCCESS
             )
+            await record_current_delivery(attempt, {"media": (outcome, None)})
             return await super().deliver(request, target, **options)
 
     pipeline = DurablePipeline(failures=2)

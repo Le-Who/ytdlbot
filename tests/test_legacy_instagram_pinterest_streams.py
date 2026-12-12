@@ -8,9 +8,18 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from curl_cffi.requests import Headers
 
-from app.services import instagram, pinterest
+from app.services import _legacy_stream, cobalt, instagram, pinterest, tikwm
 from app.services.cobalt import CobaltPickerItem, CobaltResult, CobaltService
+
+DOWNLOADS = {
+    "story": instagram,
+    "post": instagram,
+    "pinterest": pinterest,
+    "cobalt": cobalt,
+    "tikwm": tikwm,
+}
 
 
 class StreamResponse:
@@ -24,11 +33,11 @@ class StreamResponse:
         block_after_body: bool = False,
     ) -> None:
         self.chunks = chunks
-        self.headers = {"Content-Length": length} if length is not None else {}
+        self.headers = Headers({"Content-Length": length} if length is not None else {})
         self.block_after_body = block_after_body
         self.body_consumed = asyncio.Event()
 
-    async def aiter_content(self):
+    async def aiter_content(self, chunk_size=None):
         for chunk in self.chunks:
             yield chunk
         self.body_consumed.set()
@@ -56,10 +65,9 @@ def configure_stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     sessions: list[StreamSession] = []
 
     def configure(kind: str, response: StreamResponse) -> None:
-        module = pinterest if kind == "pinterest" else instagram
+        module = DOWNLOADS[kind]
         monkeypatch.setattr(module, "TEMP_DIR", str(tmp_path))
-        monkeypatch.setattr("app.core.config.TEMP_DIR", str(tmp_path))
-        monkeypatch.setattr(module, "MAX_MEDIA_BYTES", 4, raising=False)
+        monkeypatch.setattr(_legacy_stream, "MAX_MEDIA_BYTES", 4)
 
         def session_factory(*args, **kwargs):
             session = StreamSession(response)
@@ -67,7 +75,6 @@ def configure_stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             return session
 
         monkeypatch.setattr(module, "AsyncSession", session_factory)
-        monkeypatch.setattr("curl_cffi.requests.AsyncSession", session_factory)
         monkeypatch.setattr(instagram.InstagramService, "_init_pool", lambda: None)
         monkeypatch.setattr(
             instagram.InstagramService,
@@ -88,6 +95,10 @@ def configure_stream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 async def download(kind: str):
+    if kind == "cobalt":
+        return await CobaltService.download_file("https://cdn.example/media.mp4", "mp4")
+    if kind == "tikwm":
+        return await tikwm.TikWMService.download_audio("https://cdn.example/audio.mp3")
     if kind == "pinterest":
         return await pinterest._stream_download(
             "https://cdn.example/media.mp4", "pin_", "mp4"
@@ -108,7 +119,7 @@ async def download(kind: str):
     return path
 
 
-@pytest.mark.parametrize("kind", ["story", "post", "pinterest"])
+@pytest.mark.parametrize("kind", DOWNLOADS)
 async def test_cancelled_legacy_cdn_download_removes_its_partial_file(
     configure_stream, tmp_path: Path, kind: str
 ) -> None:
@@ -126,24 +137,43 @@ async def test_cancelled_legacy_cdn_download_removes_its_partial_file(
     assert sessions and all(session.closed for session in sessions)
 
 
-@pytest.mark.parametrize("kind", ["story", "post", "pinterest"])
+@pytest.mark.parametrize("kind", DOWNLOADS)
 @pytest.mark.parametrize(
     ("chunks", "length"),
-    [([], None), ([b"abc"], "4"), ([b"abc"], "100"), ([b"abc", b"de"], None)],
-    ids=["empty", "truncated", "declared-over-cap", "streamed-over-cap"],
+    [
+        ([], None),
+        ([b"abc"], "4"),
+        ([b"abc"], "100"),
+        ([b"abc", b"de"], None),
+        ([b"abc"], "-3"),
+        ([b"abc"], "unknown"),
+        ([b"abc"], "+3"),
+    ],
+    ids=[
+        "empty",
+        "truncated",
+        "declared-over-cap",
+        "streamed-over-cap",
+        "negative-length",
+        "malformed-length",
+        "signed-length",
+    ],
 )
 async def test_legacy_cdn_download_rejects_empty_truncated_or_oversize_media(
     configure_stream, tmp_path: Path, kind: str, chunks: list[bytes], length: str | None
 ) -> None:
     configure, sessions = configure_stream
+    existing = tmp_path / "existing.mp4"
+    existing.write_bytes(b"other download")
     configure(kind, StreamResponse(chunks, length=length))
 
     assert await download(kind) is None
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"other download"
     assert sessions and all(session.closed for session in sessions)
 
 
-@pytest.mark.parametrize("kind", ["story", "post", "pinterest"])
+@pytest.mark.parametrize("kind", DOWNLOADS)
 async def test_legacy_cdn_download_preserves_complete_media_at_the_byte_cap(
     configure_stream, tmp_path: Path, kind: str
 ) -> None:
@@ -157,7 +187,7 @@ async def test_legacy_cdn_download_preserves_complete_media_at_the_byte_cap(
     assert sessions and all(session.closed for session in sessions)
 
 
-@pytest.mark.parametrize("kind", ["story", "post", "pinterest"])
+@pytest.mark.parametrize("kind", DOWNLOADS)
 @pytest.mark.parametrize("encoding", ["gzip", "br"])
 async def test_encoded_cdn_response_keeps_decoded_byte_cap_without_wire_length_comparison(
     configure_stream, kind: str, encoding: str
@@ -173,7 +203,7 @@ async def test_encoded_cdn_response_keeps_decoded_byte_cap_without_wire_length_c
     assert Path(path).read_bytes() == b"abcd"
 
 
-@pytest.mark.parametrize("kind", ["story", "post", "pinterest"])
+@pytest.mark.parametrize("kind", DOWNLOADS)
 async def test_encoded_cdn_response_still_rejects_decoded_bytes_over_the_cap(
     configure_stream, tmp_path: Path, kind: str
 ) -> None:

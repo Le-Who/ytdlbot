@@ -184,6 +184,12 @@ payload are transactionally inserted into the SQLite WAL inbox. A write failure
 returns a retryable response. One worker owns the queue; Redis remains a cache and
 is not the authoritative inbox.
 
+New commits wake the worker sharing that job store. Polling remains the recovery
+path for other writers and lost notifications. Initialization adds partial
+indexes for ordered claims and payload expiry to schema version 4. Allow time
+and free disk space for the initial index build on a populated volume. The
+previous worker can still open the database. No configuration change is needed.
+
 During shutdown the drain controller stops starting heavy work while continuing
 to persist incoming updates. Active work receives a bounded 30-second drain
 budget; Compose allows 45 seconds before forced termination. At the deadline the
@@ -204,8 +210,21 @@ Delivery receipts are durable per logical item:
 
 An in-progress reservation is stored as unfinalized `uncertain` and is already
 non-replayable. A second send or replacement worker cannot reserve it again;
-only a known `failed` item can reopen an existing reservation. This rule uses
-the existing receipt schema and does not require a database migration.
+only a known `failed` item can reopen an existing reservation.
+
+On first open, the worker adds a nullable `attempt_id` column to `deliveries`
+inside a write transaction. The database stays at schema v4. A pending legacy
+row with a null attempt ID stays blocked. The older worker can still read the
+database, but lacks the new protection against delayed completions.
+
+The worker assigns a fresh ID to each Telegram send, including retries by the
+same owner. The ID and live claim must match before any result is committed.
+Album results commit together. If a write fails, the reservation stays
+uncertain for every affected item.
+Unowned writes cannot finalize a worker's in-flight send. Reclaiming the job
+with the same owner ID seals any of that owner's unfinished receipts as
+uncertain. A timeout, disconnect or unreadable Telegram response can therefore
+leave an item undelivered. Reconcile the destination before manual intervention.
 
 Lifespan exit retains ownership of runtime cleanup even if its caller is
 cancelled repeatedly. Cancellation is restored after shutdown has settled,

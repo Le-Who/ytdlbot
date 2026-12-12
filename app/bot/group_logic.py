@@ -9,13 +9,15 @@ from telegram.constants import ChatAction
 from telegram.ext import ContextTypes
 
 from app.bot.callback_work import exclusive_media_callback
+from app.bot.slideshow import deliver_pipeline_slideshow, download_api_slideshow
 from app.core import state
+from app.core.asyncio_utils import await_owned
 from app.core.config import MAX_TG_UPLOAD_MB
 from app.core.job_store import mark_current_job_failed
 from app.core.models import DownloadContext
 from app.core.process import process_owner_scope
 from app.core.texts import Texts
-from app.core.utils import extract_url_from_update
+from app.core.utils import extract_url_from_update, safe_remove
 from app.services.downloader import MediaSender
 from app.services.media.models import (
     DeliveryTarget,
@@ -29,7 +31,7 @@ from app.services.media.pipeline import (
     decode_callback_payload,
     encode_callback_data,
 )
-from app.services.ytdlp.parsers import _is_tiktok
+from app.services.ytdlp.parsers import _is_pinterest, _is_tiktok
 
 if TYPE_CHECKING:
     from app.services.cobalt import CobaltResult
@@ -81,9 +83,6 @@ async def handle_group_message(
 
     url_type, ig_target, ig_item_id = parse_instagram_url(url)
     if state.media_pipeline is not None and url_type in {"unknown", "post"}:
-        from app.services.media.models import DeliveryTarget
-        from app.services.media.pipeline import MediaPipelineError, build_media_request
-
         try:
             request = build_media_request(
                 url,
@@ -269,7 +268,7 @@ async def handle_group_message(
             logger.info("yt-dlp list_formats error in group: %s", exc)
             is_slideshow = False
 
-    is_pinterest = "pinterest" in url or "pin.it" in url
+    is_pinterest = _is_pinterest(url)
     if tiktok_auth_error:
         video_format = "gallerydl_fallback"
     else:
@@ -368,7 +367,6 @@ async def handle_group_message(
                         pix_fmt,
                         codec_tag,
                     )
-                    from app.core.utils import safe_remove
 
                     safe_remove(file_path)
                     file_path = None
@@ -529,94 +527,65 @@ async def on_group_slideshow(
     if not acquired:
         return
 
+    caption = f"👤 {user_tag}"
+    operation = f"group-slideshow:{page_url}:{mode}"
+
+    async def finish(error: str | None) -> None:
+        if error:
+            await q.edit_message_text(error)
+            return
+        try:
+            await context.bot.delete_message(chat_id, original_msg_id)
+        except Exception:  # noqa: BLE001, S110
+            pass
+        await q.delete_message()
+
+    async def notify(action: ChatAction) -> None:
+        try:
+            await context.bot.send_chat_action(chat_id=chat_id, action=action)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    async def send_video(path: str, kind: str) -> None:
+        from app.bot.keyboards import build_video_keyboard
+
+        try:
+            await q.edit_message_text(Texts.GROUP_SENDING)
+            await notify(ChatAction.UPLOAD_VIDEO)
+            gif_token = uuid.uuid4().hex
+            state.file_cache[gif_token] = path
+        except BaseException:
+            safe_remove(path)
+            raise
+        receipt = await MediaSender.send_file(
+            context.bot,
+            chat_id,
+            path,
+            is_audio=False,
+            is_gif=False,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=build_video_keyboard(gif_token),
+            operation_key=f"{operation}:{kind}",
+        )
+        await finish(None if receipt else Texts.GROUP_SEND_ERROR)
+
     try:
         await q.edit_message_text(Texts.SLIDESHOW_DOWNLOADING)
-
         if is_api and payload.api_source == "pipeline":
-            pipeline = state.media_pipeline
-            if pipeline is None:
-                await q.edit_message_text(Texts.SLIDESHOW_ERROR)
-                return
-            request = build_media_request(
-                page_url,
-                kind="auto",
-                clip=payload.section,
-                caller_scope="group",
-                exact=False,
+            await finish(
+                await deliver_pipeline_slideshow(
+                    payload,
+                    token,
+                    DeliveryTarget(str(chat_id), caller_scope="group"),
+                    is_photo_mode,
+                    caption,
+                )
             )
-            if (
-                not payload.api_json
-                or payload.api_json.get("media_id") != request.media_id
-            ):
-                await q.edit_message_text(Texts.SLIDESHOW_ERROR)
-                return
-            try:
-                if is_photo_mode:
-                    with process_owner_scope(token):
-                        receipt = await pipeline.deliver(
-                            request,
-                            DeliveryTarget(str(chat_id), caller_scope="group"),
-                            caption=f"👤 {user_tag}",
-                            parse_mode="HTML",
-                        )
-                    pipeline_success = receipt.success
-                    error_text = next(
-                        (item.error for item in receipt.items if item.error),
-                        Texts.GROUP_SEND_ERROR,
-                    )
-                else:
-                    with process_owner_scope(token):
-                        receipt = await pipeline.deliver_slideshow_video(
-                            request,
-                            DeliveryTarget(str(chat_id), caller_scope="group"),
-                            caption=f"👤 {user_tag}",
-                            parse_mode="HTML",
-                        )
-                    pipeline_success = receipt.success
-                    error_text = next(
-                        (item.error for item in receipt.items if item.error),
-                        Texts.GROUP_SEND_ERROR,
-                    )
-            except MediaPipelineError as pipeline_error:
-                await q.edit_message_text(str(pipeline_error))
-                return
-            if pipeline_success:
-                try:
-                    await context.bot.delete_message(chat_id, original_msg_id)
-                except Exception:  # noqa: BLE001, S110
-                    pass
-                await q.delete_message()
-            else:
-                await q.edit_message_text(error_text)
             return
 
         if is_api and payload.api_json:
-            from app.services.gallery_dl.service import SlideshowResult
-
-            image_paths: list[str] | None = []
-            audio_path: str | None = None
-            error = None
-
-            if payload.api_source == "tikwm":
-                from app.services.tikwm import TikWMResult, TikWMService
-
-                tikwm_result = TikWMResult(**payload.api_json)
-                image_paths, audio_path = await TikWMService.download_slideshow(
-                    tikwm_result
-                )
-            elif payload.api_source == "cobalt":
-                from app.services.cobalt import CobaltResult, CobaltService
-
-                cobalt_result = CobaltResult(**payload.api_json)
-                image_paths, audio_path = await CobaltService.download_slideshow(
-                    cobalt_result
-                )
-
-            if image_paths:
-                result = SlideshowResult(images=image_paths, audio=audio_path)
-            else:
-                result = None
-                error = "⚠️ Ошибка загрузки слайдшоу из внешнего API."
+            result, error = await download_api_slideshow(payload)
         else:
             with process_owner_scope(token):
                 result, error = await MediaSender.download_slideshow(page_url)
@@ -624,123 +593,37 @@ async def on_group_slideshow(
         if error or not result:
             from app.services.tikwm import TikWMService
 
-            logger.info(
-                "Slideshow failed in group, trying TikWM fallback: %s", page_url
-            )
-            tikwm_path, tikwm_err = await TikWMService.download_video(page_url)
+            tikwm_path, _ = await TikWMService.download_video(page_url)
             if tikwm_path:
-                await q.edit_message_text(Texts.GROUP_SENDING)
-                try:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO
-                    )
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-                caption = f"👤 {user_tag}"
-                gif_token = uuid.uuid4().hex
-                state.file_cache[gif_token] = tikwm_path
-                from app.bot.keyboards import build_video_keyboard
-
-                kb = build_video_keyboard(gif_token)
-                receipt = await MediaSender.send_file(
-                    context.bot,
-                    chat_id,
-                    tikwm_path,
-                    is_audio=False,
-                    is_gif=False,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                    operation_key=f"group-slideshow:{page_url}:{mode}:fallback-video",
-                )
-                if receipt:
-                    try:
-                        await context.bot.delete_message(chat_id, original_msg_id)
-                    except Exception:  # noqa: BLE001, S110
-                        pass
-                    await q.delete_message()
-                else:
-                    await q.edit_message_text(Texts.GROUP_SEND_ERROR)
-                return
+                await send_video(tikwm_path, "fallback-video")
             else:
-                logger.warning("TikWM fallback also failed: %s", tikwm_err)
                 await q.edit_message_text(error or Texts.SLIDESHOW_ERROR)
-                return
-
-        caption = f"👤 {user_tag}"
+            return
 
         try:
             if is_photo_mode:
                 await q.edit_message_text(Texts.SLIDESHOW_SENDING)
-                try:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO
-                    )
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
+                await notify(ChatAction.UPLOAD_PHOTO)
                 receipt = await MediaSender.send_slideshow_photos(
                     context.bot,
                     chat_id,
                     result.images,
                     caption=caption,
                     parse_mode="HTML",
-                    operation_key=f"group-slideshow:{page_url}:{mode}:photos",
+                    operation_key=f"{operation}:photos",
                 )
-                if receipt:
-                    try:
-                        await context.bot.delete_message(chat_id, original_msg_id)
-                    except Exception:  # noqa: BLE001, S110
-                        pass
-                    await q.delete_message()
-                else:
-                    await q.edit_message_text(Texts.GROUP_SEND_ERROR)
+                await finish(None if receipt else Texts.GROUP_SEND_ERROR)
             else:
                 await q.edit_message_text(Texts.SLIDESHOW_CONVERTING)
-
                 with process_owner_scope(token):
                     video_path = await MediaSender.images_to_video(
                         result.images, result.audio
                     )
-                if not video_path:
-                    await q.edit_message_text(Texts.SLIDESHOW_ERROR)
-                    return
-
-                await q.edit_message_text(Texts.GROUP_SENDING)
-                try:
-                    await context.bot.send_chat_action(
-                        chat_id=chat_id, action=ChatAction.UPLOAD_VIDEO
-                    )
-                except Exception:  # noqa: BLE001, S110
-                    pass
-
-                gif_token = uuid.uuid4().hex
-                state.file_cache[gif_token] = video_path
-                from app.bot.keyboards import build_video_keyboard
-
-                kb = build_video_keyboard(gif_token)
-                receipt = await MediaSender.send_file(
-                    context.bot,
-                    chat_id,
-                    video_path,
-                    is_audio=False,
-                    is_gif=False,
-                    caption=caption,
-                    parse_mode="HTML",
-                    reply_markup=kb,
-                    operation_key=f"group-slideshow:{page_url}:{mode}:video",
-                )
-                if receipt:
-                    try:
-                        await context.bot.delete_message(chat_id, original_msg_id)
-                    except Exception:  # noqa: BLE001, S110
-                        pass
-                    await q.delete_message()
+                if video_path:
+                    await send_video(video_path, "video")
                 else:
-                    await q.edit_message_text(Texts.GROUP_SEND_ERROR)
-
+                    await q.edit_message_text(Texts.SLIDESHOW_ERROR)
         finally:
-            await asyncio.to_thread(MediaSender.cleanup_slideshow, result)
+            await await_owned(asyncio.to_thread(MediaSender.cleanup_slideshow, result))
     finally:
         state.download_queue.release()

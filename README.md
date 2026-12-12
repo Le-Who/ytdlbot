@@ -65,8 +65,9 @@ cookies, a proxy, payment, or manual CAPTCHA. See
 - Empty gallery-dl extraction results try the remaining configured routes
   without cooling a shared route needed by another extractor. Policy-aware
   extraction selects its route explicitly, including direct access.
-- HTTP streams honor yt-dlp's bounded range size, validate every partial
-  response, and abort unread transfers during cancellation and failover.
+- HTTP streams honor yt-dlp's bounded range size and validate every partial
+  response. A single unsolicited HTTP 206 must span the complete file.
+  Downloads that cross the size limit after headers abort the response.
 - A direct FxTwitter MP4 may be delivered without an audio track when no audio
   was requested. Clips, transformed files, and explicit audio requests still
   require the expected audio stream.
@@ -166,7 +167,17 @@ Per-item receipt outcomes are important:
 - `uncertain` is not retried automatically because Telegram may already have
   accepted the send.
 
-Normal deployment shutdown keeps the webhook configured.
+An unreadable response after upload leaves the outcome uncertain. A committed
+update wakes the local worker immediately. Periodic polling still recovers work
+after restart or a missed notification. Normal deployment shutdown keeps the
+webhook configured.
+
+Each upload reservation has an attempt ID. A delayed reply for a failed attempt
+cannot finish its replacement. The worker reads existing receipts once per
+delivery and records each Telegram album response in one transaction.
+
+See the [delivery and media review](docs/testing/2026-12-12-delivery-and-media-review.md)
+for offline measurements, safety assumptions, counterexamples and remaining limits.
 
 ## Setup
 
@@ -174,7 +185,7 @@ Prerequisites:
 
 - Python 3.12;
 - ffmpeg and ffprobe;
-- Redis for the production cache/limiter profile;
+- Redis with `GETEX` support for the production cache/limiter profile (the Compose image includes it);
 - Docker Compose for the documented production topology;
 - a Local Telegram Bot API server for production delivery.
 
@@ -245,6 +256,11 @@ Useful HTTP routes:
 - `GET /dl/{token}` — bounded cached media download route.
 
 ## Testing
+
+Use an isolated test environment. Set `PYTHON_DOTENV_DISABLED=1`,
+`BOT_TOKEN=test_token`, `TELEGRAM_SECRET_TOKEN=test-secret` and
+`WEBHOOK_URL=https://example.com` in the test shell. Inherited settings take
+precedence over the defaults in `tests/conftest.py`.
 
 Deterministic local suite:
 
